@@ -132,6 +132,30 @@ function medRevenuePayerResponseReason(result: EligibilityResult | undefined): s
   return sanitizeWaystarErrorMessage(typeof reason === "string" ? reason : String(reason ?? ""));
 }
 
+function getPrimaryInsuranceName(row: EligibilityInputRow | undefined): string {
+  if (!row?.raw) return "";
+  const raw = row.raw;
+  const headerKeys = Object.keys(raw);
+  const insuranceAliases = [
+    "primary insurance name",
+    "primary insurance",
+    "payer",
+    "payer name",
+    "insurance name",
+    "insurance",
+  ];
+  for (const alias of insuranceAliases) {
+    const key = headerKeys.find((k) => k.toLowerCase().includes(alias));
+    if (key) return String(raw[key]).trim();
+  }
+  // Fallback: look for any key containing "payer" or "insurance"
+  const fallbackKey = headerKeys.find(
+    (k) => k.toLowerCase().includes("payer") || k.toLowerCase().includes("insurance")
+  );
+  if (fallbackKey) return String(raw[fallbackKey]).trim();
+  return "";
+}
+
 function medRevenueErrorMessage(result: EligibilityResult | undefined, error?: string): string {
   const sanitizedError = sanitizeWaystarErrorMessage(error);
   const payerReason = medRevenuePayerResponseReason(result);
@@ -226,6 +250,15 @@ export async function buildWaystarOutputWorkbook(options: {
           ? result.planStatus || "The payer response did not establish eligibility."
           : "")),
     },
+    { header: "Comments", value: (_row: EligibilityInputRow | undefined, result: EligibilityResult | undefined) => {
+      const insuranceName = getPrimaryInsuranceName(_row);
+      const coverageStatus = result?.coverageStatus || "";
+      const effDate = result?.effectiveDate || "";
+      const planType = result?.planType || "";
+      const relationship = result?.relationshipToSubscriber || "";
+      const insuranceType = result?.insuranceType || "";
+      return `The patient's insurance coverage with ${insuranceName} is ${coverageStatus}, effective from ${effDate}, under the ${planType} plan, with the subscriber relationship as ${relationship} and insurance type as ${insuranceType}.`;
+    }},
   ];
   stripExistingWaystarOutputColumns(sheet, outputColumns.map((column) => column.header));
   const outputStartColumn = sheet.columnCount + 1;
