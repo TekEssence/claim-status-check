@@ -3423,7 +3423,7 @@ export function ClaimStatusPage({ forcedPortalId = null }: { forcedPortalId?: Po
               >
                 <div className="max-w-[25rem]">
                   <h1 className="text-[2rem] font-semibold tracking-[-0.05em] text-slate-950">
-                    Welcome Back, <span className="text-[#2563EB]">{userDisplayName || "Afrin"}</span> ðŸ‘‹
+                    Welcome Back, <span className="text-[#2563EB]">{userDisplayName || "Afrin"}</span>
                   </h1>
                   <p className="mt-3 max-w-md text-sm leading-6 text-slate-600">
                     Select a healthcare payer portal to automate claim status verification.
