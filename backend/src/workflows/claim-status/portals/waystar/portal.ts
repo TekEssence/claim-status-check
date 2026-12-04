@@ -1180,11 +1180,40 @@ export async function openWaystarHistoryPopup(page: Page, matchedRow: Locator): 
   return null;
 }
 
+export class WaystarEobDisabledError extends Error {
+  constructor() {
+    super("EOB button disabled - no EOB available on website");
+    this.name = "WaystarEobDisabledError";
+  }
+}
+
 export async function openWaystarEobPopup(page: Page): Promise<Page | null> {
+  // Try specific selector first (enabled button with data attributes)
   const exactEobButton = page.locator("button.mediumDefaultButton.actionBarButton.viewClaimEOBButton.link-open[data-new-window='true'][data-link-url*='ViewEOB.aspx']").filter({ hasText: /^\s*EOB\s*$/ }).first();
-  const eobButton = await exactEobButton.isVisible({ timeout: 5000 }).catch(() => false)
-    ? exactEobButton
-    : await firstVisibleEnabledLocator(page, WAYSTAR_CLAIM_STATUS_SELECTORS.results.eobButtons, 10000);
+  const isExactEobVisible = await exactEobButton.isVisible({ timeout: 5000 }).catch(() => false);
+
+  let eobButton: Locator | null = null;
+
+  if (isExactEobVisible) {
+    eobButton = exactEobButton;
+  } else {
+    // Fallback: try finding EOB button without strict data attributes.
+    // This matches buttons like: <button class="mediumDefaultButton actionBarButton viewClaimEOBButton" disabled="disabled">EOB</button>
+    const fallbackButton = page.locator("button.mediumDefaultButton.actionBarButton.viewClaimEOBButton:has-text('EOB')").first();
+    const isFallbackVisible = await fallbackButton.isVisible({ timeout: 5000 }).catch(() => false);
+
+    if (isFallbackVisible) {
+      // Check if button is disabled - if disabled, treat as "no EOB available"
+      const isDisabled = await fallbackButton.evaluate((el) => (el as HTMLButtonElement).disabled).catch(() => false);
+      if (isDisabled) {
+        // Button is disabled = no EOB available on website. Throw a dedicated
+        // error so the caller can distinguish this from a genuinely missing
+        // button or a popup that failed to open.
+        throw new WaystarEobDisabledError();
+      }
+      eobButton = fallbackButton;
+    }
+  }
 
   if (!eobButton) {
     return null;
@@ -1195,6 +1224,7 @@ export async function openWaystarEobPopup(page: Page): Promise<Page | null> {
     throw new Error(`Unexpected Waystar action button matched instead of EOB: ${eobLabel}`);
   }
 
+  // Use the eobButton we found (either exact or fallback)
   return openPopupFromAction(page, eobButton, {
     textMarkers: ["name", "icn", "check date", "sub totals"],
     minimumTextMatches: 2,

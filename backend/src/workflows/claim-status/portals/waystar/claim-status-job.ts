@@ -15,6 +15,7 @@ import {
   loginToWaystarClaimStatus,
   navigateToWaystarClaimSearch,
   openWaystarEobPopup,
+  WaystarEobDisabledError,
   openWaystarHistoryPopup,
   parseWaystarEobText,
   searchWaystarClaim,
@@ -488,25 +489,36 @@ export async function runWaystarClaimStatusJob(formData: FormData, context: Scra
           addAudit(auditRows, row.inputRowId, "history", "opened", "Opened History for the selected latest transaction row.");
 
           let eobFailureReason = "";
+          let eobButtonDisabled = false;
           for (let attempt = 1; attempt <= EOB_POPUP_RETRY_ATTEMPTS; attempt += 1) {
             eobFailureReason = "";
             addAudit(auditRows, row.inputRowId, "eob", "attempt", `Attempt ${attempt} to open EOB from History.`);
             let eobPopup: Page | null = null;
 
             try {
-              eobPopup = await openWaystarEobPopup(historyPopup).catch((error) => {
-                eobFailureReason = `EOB popup attempt ${attempt} failed: ${getFailureMessage(error)}`;
-                return null;
-              });
-
-              if (!eobPopup) {
-                if (!eobFailureReason) {
-                  eobFailureReason = `EOB popup did not open on attempt ${attempt}.`;
-                }
-                addAudit(auditRows, row.inputRowId, "eob", "retry", eobFailureReason);
-                continue;
+              eobPopup = await openWaystarEobPopup(historyPopup);
+            } catch (error) {
+              if (error instanceof WaystarEobDisabledError) {
+                // Disabled EOB button means the website has no EOB for this claim.
+                // This is not a failure - stop retrying; the skipped audit entry is
+                // added once the retry loop finishes.
+                eobButtonDisabled = true;
+                eobFailureReason = error.message;
+                break;
               }
+              eobFailureReason = `EOB popup attempt ${attempt} failed: ${getFailureMessage(error)}`;
+            }
 
+            if (!eobPopup) {
+              if (!eobFailureReason) {
+                eobFailureReason = `EOB popup did not open on attempt ${attempt}.`;
+              }
+              addAudit(auditRows, row.inputRowId, "eob", "retry", eobFailureReason);
+              continue;
+            }
+
+            eobButtonDisabled = false;
+            try {
               await eobPopup.bringToFront().catch(() => {});
               const eobText = await extractWaystarEobText(eobPopup);
               const candidateExtraction = parseWaystarEobText(eobText);
@@ -543,19 +555,34 @@ export async function runWaystarClaimStatusJob(formData: FormData, context: Scra
           }
 
           if (!extraction) {
-            await markRowFailed({
-              context,
-              page,
-              row,
-              errorRows,
-              auditRows,
-              errorType: "eob_not_available",
-              step: "eob",
-              message: eobFailureReason || "EOB did not open or extract successfully after all retry attempts.",
-              captureScreenshot: true,
-            });
-            outputRows.push(buildWaystarMissingEobOutputRow(row));
-            continue;
+            // If EOB button was disabled, do not mark row as failed - it's a valid
+            // scenario where the website simply does not have an EOB for this claim.
+            // Still produce the missing EOB output row with NA values.
+            if (eobButtonDisabled) {
+              // Do not call markRowFailed - just add audit entry and log it clearly
+              const disabledMessage = eobFailureReason || "EOB button disabled - no EOB available on website";
+              addAudit(auditRows, row.inputRowId, "eob", "skipped", disabledMessage);
+              await context.log({ level: "info", message: `Waystar row ${row.inputRowId} skipped: ${disabledMessage}`, rowIndex: row.inputRowId });
+              outputRows.push(buildWaystarMissingEobOutputRow(row));
+            } else {
+              await markRowFailed({
+                context,
+                page,
+                row,
+                errorRows,
+                auditRows,
+                errorType: "eob_not_available",
+                step: "eob",
+                message: eobFailureReason || "EOB did not open or extract successfully after all retry attempts.",
+                captureScreenshot: true,
+              });
+              outputRows.push(buildWaystarMissingEobOutputRow(row));
+            }
+          } else {
+            // Only build output rows when extraction is successful
+            outputRows.push(...buildOutputRows(row, extraction));
+            addAudit(auditRows, row.inputRowId, "output", "completed", `Wrote ${extraction.procedureLines.length || 1} extracted EOB row(s) to the output workbook.`);
+            await context.log({ level: "info", message: `Waystar row ${row.inputRowId} completed with extracted EOB data.`, rowIndex: row.inputRowId });
           }
         } finally {
           if (historyPopup !== page) {
@@ -563,10 +590,6 @@ export async function runWaystarClaimStatusJob(formData: FormData, context: Scra
             await page.bringToFront().catch(() => {});
           }
         }
-
-        outputRows.push(...buildOutputRows(row, extraction));
-        addAudit(auditRows, row.inputRowId, "output", "completed", `Wrote ${extraction.procedureLines.length || 1} extracted EOB row(s) to the output workbook.`);
-        await context.log({ level: "info", message: `Waystar row ${row.inputRowId} completed with extracted EOB data.`, rowIndex: row.inputRowId });
       } catch (error) {
         await markRowFailed({
           context,
