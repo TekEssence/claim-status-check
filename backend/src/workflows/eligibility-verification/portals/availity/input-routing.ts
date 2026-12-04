@@ -2,7 +2,9 @@ import * as XLSX from "xlsx";
 
 export type AvailityEligibilityPayerId =
   | "aetna-medicare"
+  | "anthem-ca"
   | "bcbs"
+  | "health-net"
   | "humana"
   | "van-lang-ipa"
   | "amerigroup"
@@ -10,6 +12,10 @@ export type AvailityEligibilityPayerId =
   | "wellcare";
 
 export const AVAILITY_ORIGINAL_ROW_FIELD = "__AvailityOriginalRow";
+
+export function availityInputRowNumber(row: Record<string, unknown>, index: number, apex: boolean): number {
+  return apex && typeof row.__rowNum__ === "number" ? row.__rowNum__ + 1 : index + 2;
+}
 
 export type AvailityEligibilityPayerBatch = {
   payerId: AvailityEligibilityPayerId;
@@ -49,7 +55,7 @@ const PAYER_HEADERS = [
   "Primary Insurance Payer State",
 ];
 
-function findPayerName(row: Record<string, unknown>): string {
+export function findAvailityInputPayerName(row: Record<string, unknown>): string {
   const wanted = new Set(PAYER_HEADERS.map(normalizeKey));
   const match = Object.entries(row).find(([header]) => wanted.has(normalizeKey(header)));
   return normalize(match?.[1]);
@@ -71,6 +77,15 @@ export function resolveAvailityEligibilityInputPayer(payerName: string): Availit
   if (normalized.includes("wellcare")) return "wellcare";
   if (normalized.includes("wellpoint")) return "wellpoint";
   throw new Error(unsupportedPayerError(payerName));
+}
+
+function resolveApexInputPayer(payerName: string): AvailityEligibilityPayerId {
+  const normalized = normalizeKey(payerName);
+  if (normalized === "bluecrossanthem" || normalized === "anthemca") return "anthem-ca";
+  if (normalized.includes("healthnet")) return "health-net";
+  const payer = resolveAvailityEligibilityInputPayer(payerName);
+  if (payer === "aetna-medicare" || payer === "humana") return payer;
+  throw new Error("Unsupported Apex payer.");
 }
 
 function unsupportedPayerError(payerName: string): string {
@@ -105,6 +120,7 @@ function createPayerBatches(
 
 export async function readAvailityEligibilityInputRouting(
   inputFile: File,
+  apex = false,
 ): Promise<AvailityEligibilityInputRouting> {
   const workbook = XLSX.read(await inputFile.arrayBuffer(), { type: "array" });
   const sheet = workbook.Sheets[workbook.SheetNames[0]];
@@ -114,9 +130,15 @@ export async function readAvailityEligibilityInputRouting(
 
   const grouped = new Map<AvailityEligibilityPayerId, Record<string, unknown>[]>();
   const skippedRows: AvailityEligibilitySkippedRow[] = [];
+  const projectHeader = apex ? Object.keys(rows[0]).find((header) =>
+    ["project", "projectname", "projectid"].includes(normalizeKey(header))) : undefined;
   for (const [index, row] of rows.entries()) {
-    const rowNumber = index + 2;
-    const payerName = findPayerName(row);
+    const rowNumber = availityInputRowNumber(row, index, apex);
+    const payerName = findAvailityInputPayerName(row);
+    if (projectHeader && normalizeKey(row[projectHeader]) !== "apex") {
+      skippedRows.push({ rowNumber, payerName, error: `Row ${rowNumber} does not belong to the Apex project.` });
+      continue;
+    }
     if (!payerName) {
       skippedRows.push({
         rowNumber,
@@ -127,12 +149,12 @@ export async function readAvailityEligibilityInputRouting(
     }
     let payerId: AvailityEligibilityPayerId;
     try {
-      payerId = resolveAvailityEligibilityInputPayer(payerName);
+      payerId = apex ? resolveApexInputPayer(payerName) : resolveAvailityEligibilityInputPayer(payerName);
     } catch {
       skippedRows.push({
         rowNumber,
         payerName,
-        error: unsupportedPayerError(payerName),
+        error: apex ? `Apex Availity supports Aetna, Humana, Blue Cross Anthem, and Health Net. Unsupported payer: "${payerName}".` : unsupportedPayerError(payerName),
       });
       continue;
     }

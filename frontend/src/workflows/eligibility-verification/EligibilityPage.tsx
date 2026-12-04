@@ -25,6 +25,7 @@ import {
 import {
   getEligibilityPortal,
   getEligibilityPortalsForProject,
+  type EligibilityProjectId,
 } from "./registry";
 import type { ErrorScreenshot, JobProgressValue, ScrapeJobEvent } from "../../types/job";
 import { WaystarInputForm } from "./portals/waystar/WaystarInputForm";
@@ -66,6 +67,12 @@ const eligibilityProjects = [
     description: "Runs eligibility verification through the selected MedRevenu portal.",
     configured: true,
   },
+  {
+    id: "apex",
+    name: "Apex",
+    description: "Checks Aetna, Humana, Blue Cross Anthem, and Health Net eligibility through Availity.",
+    configured: true,
+  },
 ] as const;
 
 function downloadBase64File(filename: string, base64: string, mimeType: string): void {
@@ -84,11 +91,14 @@ export function EligibilityPage() {
   const pathname = usePathname();
   const segments = pathname.split("/").filter(Boolean);
   const portal = getEligibilityPortal(segments[1] ?? null);
+  const apexPortal = portal?.id === "apex-availity";
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [inputFile, setInputFile] = useState<File | null>(null);
   const [credentialFile, setCredentialFile] = useState<File | null>(null);
-  const [projectId, setProjectId] = useState<"minimax" | "medrevenue">("minimax");
+  const [selectedProjectId, setProjectId] = useState<EligibilityProjectId>("minimax");
+  const projectId = apexPortal ? "apex" : portal && selectedProjectId === "apex" ? "minimax" : selectedProjectId;
+  const projectName = eligibilityProjects.find((project) => project.id === projectId)?.name;
   const [jobId, setJobId] = useState("");
   const [status, setStatus] = useState("");
   const [logs, setLogs] = useState<string[]>([]);
@@ -108,7 +118,7 @@ export function EligibilityPage() {
   const heading = portal?.name ?? "Eligibility Verification";
   const canStart = Boolean(portal && projectId && inputFile && credentialFile && !isStarting);
 
-  function changeProject(nextProjectId: "minimax" | "medrevenue") {
+  function changeProject(nextProjectId: EligibilityProjectId) {
     if (nextProjectId === projectId || isRunning) return;
     setProjectId(nextProjectId);
     setInputFile(null);
@@ -122,7 +132,7 @@ export function EligibilityPage() {
 
   useEffect(() => {
     const requestedProject = new URLSearchParams(window.location.search).get("project");
-    if (requestedProject === "minimax" || requestedProject === "medrevenue") {
+    if (requestedProject === "minimax" || requestedProject === "medrevenue" || requestedProject === "apex") {
       window.queueMicrotask(() => setProjectId(requestedProject));
     }
     if (isCognitoMode()) {
@@ -241,7 +251,7 @@ export function EligibilityPage() {
     void getCurrentAutomationJob({ workflowId: "eligibility-verification", portalId: portal.id }).then((job) => {
       if (!job) return;
       const activeProjectId = job.metadata?.projectId;
-      if (activeProjectId === "minimax" || activeProjectId === "medrevenue") {
+      if (activeProjectId === "minimax" || activeProjectId === "medrevenue" || activeProjectId === "apex") {
         setProjectId(activeProjectId);
       }
       setJobId(job.jobId);
@@ -422,9 +432,9 @@ export function EligibilityPage() {
                   <div className="mt-6 flex items-end justify-between gap-4">
                     <div>
                       <p className="text-[0.7rem] font-semibold uppercase tracking-[0.22em] text-sky-600">Portal Selection</p>
-                      <h2 className="mt-2 text-xl font-semibold text-slate-950">{projectId === "minimax" ? "Minimax" : "MedRevenu"} portals</h2>
+                      <h2 className="mt-2 text-xl font-semibold text-slate-950">{projectName} portals</h2>
                     </div>
-                    <span className="rounded-full bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700">Project: {projectId === "minimax" ? "Minimax" : "MedRevenu"}</span>
+                    <span className="rounded-full bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700">Project: {projectName}</span>
                   </div>
                   <div className="mt-6 grid gap-4 md:grid-cols-2">
                     {getEligibilityPortalsForProject(projectId).map((item) => (
@@ -447,7 +457,7 @@ export function EligibilityPage() {
                   <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_19rem] lg:items-center">
                     <div className="max-w-xl">
                       <div className="flex items-center gap-3">
-                        <span className="flex h-12 w-12 items-center justify-center rounded-[1rem] bg-blue-50 text-sm font-semibold text-blue-700 shadow-inner">{portal.id === "availity" ? "AV" : portal.id === "uhc" ? "UHC" : "WS"}</span>
+                        <span className="flex h-12 w-12 items-center justify-center rounded-[1rem] bg-blue-50 text-sm font-semibold text-blue-700 shadow-inner">{portal.id === "availity" || apexPortal ? "AV" : portal.id === "uhc" ? "UHC" : "WS"}</span>
                         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[0.72rem] font-semibold text-emerald-600"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Ready</span>
                       </div>
                       <h1 className="mt-4 text-[1.8rem] font-semibold tracking-[-0.05em] text-slate-950">{heading}</h1>
@@ -480,7 +490,7 @@ export function EligibilityPage() {
                   <div className="mb-5 rounded-[1.2rem] border border-sky-100 bg-white/90 p-4">
                     <p className="text-sm font-semibold text-slate-900">Select Project</p>
                     <div className="mt-3 grid gap-3 md:grid-cols-2">
-                      {eligibilityProjects.map((project) => {
+                      {eligibilityProjects.filter((project) => apexPortal === (project.id === "apex")).map((project) => {
                         const selected = projectId === project.id;
                         return (
                           <button
@@ -497,7 +507,7 @@ export function EligibilityPage() {
                       })}
                     </div>
                   </div>
-                  {portal.id === "medical" ? <MediCalInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "healthnet" ? <HealthNetInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "iehp" ? <IehpInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "trizetto" ? <TriZettoInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "noridian" ? <NoridianInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "uhc" ? <UhcInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "minimax"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "availity" ? <AvailityInputForm projectId={projectId} inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : <WaystarInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} />}
+                  {portal.id === "medical" ? <MediCalInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "healthnet" ? <HealthNetInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "iehp" ? <IehpInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "trizetto" ? <TriZettoInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "noridian" ? <NoridianInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "medrevenue"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : portal.id === "uhc" ? <UhcInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart && projectId === "minimax"} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : (portal.id === "availity" || apexPortal) ? <AvailityInputForm projectId={projectId} inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} /> : <WaystarInputForm inputFile={inputFile} credentialFile={credentialFile} isRunning={isStarting} canStart={canStart} onInputFileChange={setInputFile} onCredentialFileChange={setCredentialFile} onSubmit={start} onCancel={cancel} />}
                 </div>
                 {isRunning && jobId ? <button type="button" onClick={() => void cancel()} className="mt-3 rounded-xl border border-red-200 bg-white px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-50">Cancel current run</button> : null}
                 {otpRequest ? <div className="mt-5 rounded-[1.4rem] border border-amber-200 bg-amber-50 p-5"><p className="font-semibold text-slate-950">{otpRequest.label}</p><p className="mt-1 text-sm text-slate-600">{otpRequest.message}</p><div className="mt-3 flex gap-3"><input value={otpValue} onChange={(event) => setOtpValue(event.target.value)} className="min-w-0 flex-1 rounded-xl border border-amber-300 bg-white px-3 py-2 text-sm" placeholder="Enter code" /><button type="button" onClick={submitOtp} disabled={!otpValue.trim()} className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Submit code</button></div></div> : null}

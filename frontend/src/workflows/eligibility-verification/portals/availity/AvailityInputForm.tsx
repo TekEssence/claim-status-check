@@ -3,7 +3,7 @@ import { PortalUploadCard } from "@/frontend/src/components/portal-workflow/Port
 import { FileSpreadsheet, KeyRound, LoaderCircle, Play, Square } from "lucide-react";
 
 type Props = {
-  projectId?: "minimax" | "medrevenue";
+  projectId?: "minimax" | "medrevenue" | "apex";
   inputFile: File | null;
   credentialFile: File | null;
   isRunning: boolean;
