@@ -93,6 +93,15 @@ export type WaystarLoginOptions = {
   robustAdditionalAuthentication?: boolean;
 };
 
+/**
+ * Transition trace. Logs the elapsed time at each awaiting stage between a
+ * payer response and the next patient's Submit so a stall can be pinned to a
+ * single function instead of a range. Format: `[DEBUG] <stage> | +<ms> | <iso>`.
+ */
+function logWaystarStage(label: string, startedAt: number): void {
+  console.log(`[DEBUG] ${label} | +${Date.now() - startedAt}ms | ${new Date().toISOString()}`);
+}
+
 export async function loginToWaystar(page: Page, credentials: WaystarCredentials, options: WaystarLoginOptions = {}): Promise<void> {
   await enableReminderAutoDismiss(page);
   try {
@@ -271,6 +280,8 @@ export function isWaystarAbortedNavigationError(error: unknown): boolean {
 }
 
 export async function openEligibilityInquiry(page: Page): Promise<Page> {
+  const startedAt = Date.now();
+  logWaystarStage(`openEligibilityInquiry started (pages=${page.context().pages().length})`, startedAt);
   // Pendo can inject its promotion after login has completed. Re-run the
   // immediate dismissal immediately before clicking the control it obscures.
   await enableReminderAutoDismiss(page);
@@ -280,11 +291,13 @@ export async function openEligibilityInquiry(page: Page): Promise<Page> {
     await pendoBackdrop.waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
   }
   const pendoStillBlocking = await pendoBackdrop.isVisible().catch(() => false);
+  logWaystarStage(`openEligibilityInquiry reminder/pendo handling complete (pendoBlocking=${pendoStillBlocking})`, startedAt);
 
   const existingInquiryPage = page.context().pages().find((candidate) =>
     candidate !== page && !candidate.isClosed() && candidate.url().includes("eligibility.zirmed.com/DDE"),
   );
   if (existingInquiryPage) {
+    logWaystarStage("openEligibilityInquiry reusing the existing DDE inquiry page", startedAt);
     await enableCardSwipeAutoClose(existingInquiryPage);
     await existingInquiryPage.bringToFront().catch(() => {});
     await recoverStaleInquiryOverlay(existingInquiryPage);
@@ -311,17 +324,21 @@ export async function openEligibilityInquiry(page: Page): Promise<Page> {
       await existingInquiryPage.bringToFront().catch(() => {});
       await waitForInquiryControls(existingInquiryPage);
       await humanPause(existingInquiryPage, 1000, 1800);
+      logWaystarStage("openEligibilityInquiry existing DDE page reset via Change Inquiry Details", startedAt);
       return existingInquiryPage;
     }
 
     await waitForInquiryControls(existingInquiryPage);
+    logWaystarStage("openEligibilityInquiry existing DDE page reused as-is", startedAt);
     return existingInquiryPage;
   }
 
+  logWaystarStage("openEligibilityInquiry no DDE page present; opening one from the dashboard", startedAt);
   let lastError: unknown;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const popupPromise = page.context().waitForEvent("page", { timeout: 15000 }).catch(() => null);
     const eligibilityButton = page.locator(WAYSTAR_SELECTORS.navigation.eligibility).first();
+    logWaystarStage(`openEligibilityInquiry attempt ${attempt}: clicking Eligibility`, startedAt);
     if (pendoStillBlocking) {
       // A forced pointer click still lands on Pendo's backdrop. Activating the
       // real input through the DOM invokes Waystar's onclick handler directly.
@@ -329,19 +346,25 @@ export async function openEligibilityInquiry(page: Page): Promise<Page> {
     } else {
       await eligibilityButton.click();
     }
+    logWaystarStage(`openEligibilityInquiry attempt ${attempt}: Eligibility clicked, waiting for popup`, startedAt);
     const popup = await popupPromise;
     if (!popup) {
+      logWaystarStage(`openEligibilityInquiry attempt ${attempt}: popup did not open within 15s`, startedAt);
       lastError = new Error(`Waystar did not open the DDE inquiry window on attempt ${attempt}.`);
       continue;
     }
+    logWaystarStage(`openEligibilityInquiry attempt ${attempt}: popup opened`, startedAt);
     try {
       await enableCardSwipeAutoClose(popup);
       await popup.waitForLoadState("domcontentloaded").catch(() => {});
       await popup.bringToFront().catch(() => {});
+      logWaystarStage(`openEligibilityInquiry attempt ${attempt}: waiting for inquiry controls`, startedAt);
       await waitForInquiryControls(popup);
+      logWaystarStage(`openEligibilityInquiry attempt ${attempt}: inquiry controls ready`, startedAt);
       return popup;
     } catch (error) {
       lastError = error;
+      logWaystarStage(`openEligibilityInquiry attempt ${attempt}: popup unusable - ${error instanceof Error ? error.message : String(error)}`, startedAt);
       await popup.close().catch(() => {});
     }
   }
@@ -415,7 +438,10 @@ export async function submitWaystarInquiry(options: {
   row: EligibilityInputRow;
 }): Promise<WaystarInquiryPayload> {
   const { page, credentials, payerName, row } = options;
+  const submitStartedAt = Date.now();
+  logWaystarStage(`submitWaystarInquiry started (row ${row.originalIndex}, payer ${payerName})`, submitStartedAt);
   const inquiryPage = await openEligibilityInquiry(page);
+  logWaystarStage(`submitWaystarInquiry inquiry page ready (row ${row.originalIndex})`, submitStartedAt);
   await humanPause(inquiryPage, 650, 1200);
   let expectedServiceType = resolveWaystarServiceTypeCode(
     options.serviceTypeCode,
@@ -628,6 +654,7 @@ export async function submitWaystarInquiry(options: {
     options.isCancelled,
     options.onWaiting,
   );
+  logWaystarStage(`submitWaystarInquiry outcome=${outcome} (row ${row.originalIndex})`, submitStartedAt);
   if (outcome === "cancelled") {
     throw new Error("Waystar eligibility cancellation requested.");
   }
@@ -646,14 +673,18 @@ export async function submitWaystarInquiry(options: {
   // already visible. Do not turn a visible ACTIVE/INACTIVE response into an
   // automation error just because that stale overlay did not disappear.
   await waitForBlockingOverlaysToClear(inquiryPage, 10000).catch(() => {});
+  logWaystarStage(`submitWaystarInquiry overlays cleared (row ${row.originalIndex})`, submitStartedAt);
   // The status bar can appear before all payer-returned sections finish rendering.
   // Keep the result visible before taking the DOM snapshot.
   await inquiryPage.waitForTimeout(2000);
+  logWaystarStage(`submitWaystarInquiry render settle complete (row ${row.originalIndex})`, submitStartedAt);
 
   // --- TEMPORARY DEBUG DUMP: remove once we've extended the scraper ---
   
   // --- END TEMPORARY DEBUG DUMP ---
 
+  const extractionStartedAt = Date.now();
+  logWaystarStage(`submitWaystarInquiry starting payload extraction (row ${row.originalIndex})`, submitStartedAt);
   const payload = await evaluateWaystarPage(inquiryPage, (selectors) => {
     // ---- generic helpers ----
     function textOf(el: Element | null): string {
@@ -1174,6 +1205,7 @@ const dataId = header.getAttribute("data-id");
       sectionStatus: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.sectionStatus),
     },
   });
+  logWaystarStage(`submitWaystarInquiry payload extracted (row ${row.originalIndex}, extraction=${Date.now() - extractionStartedAt}ms)`, submitStartedAt);
   if (options.projectConfig?.exactUmrDates || options.projectConfig?.exactAetnaDates) {
     // Optional enrichment must never discard an already extracted response.
     try {
@@ -1224,6 +1256,7 @@ const dataId = header.getAttribute("data-id");
       } : {}),
     } };
   }
+  logWaystarStage(`submitWaystarInquiry completed (row ${row.originalIndex})`, submitStartedAt);
   return payload;
 }
 
@@ -1540,9 +1573,12 @@ function normalizeRelationship(value: string): string {
   return normalized;
 }
 async function selectPayer(page: Page, payerName: string, projectConfig?: WaystarPayerProjectConfig): Promise<void> {
+  const startedAt = Date.now();
+  logWaystarStage(`selectPayer started (${payerName})`, startedAt);
   let primaryError: unknown;
   try {
     await selectPayerByName(page, payerName, projectConfig);
+    logWaystarStage(`selectPayer selected ${payerName}`, startedAt);
     return;
   } catch (error) {
     primaryError = error;
@@ -1565,12 +1601,14 @@ async function selectPayer(page: Page, payerName: string, projectConfig?: Waysta
 }
 
 async function selectPayerByName(page: Page, payerName: string, projectConfig?: WaystarPayerProjectConfig): Promise<void> {
+  const selectPayerStartedAt = Date.now();
   const skipProviderReadiness = Boolean(projectConfig?.skipProviderHandling);
   const requireExactSuggestionCommit = Boolean(projectConfig?.requireExactPayerSuggestionCommit);
   const payerInput = page.locator(WAYSTAR_SELECTORS.inquiry.payerInput).first();
   if (await payerInput.isVisible().catch(() => false)) {
     const retainedPayer = await payerInput.inputValue().catch(() => "");
     if (matchesConfiguredWaystarPayer(retainedPayer, payerName, projectConfig) && !requireExactSuggestionCommit) {
+      logWaystarStage(`selectPayerByName retained payer text matches "${payerName}"`, selectPayerStartedAt);
       if (skipProviderReadiness) return;
       if (await isProviderReady(page, 2000)) return;
       await commitTypedPayerSelection(payerInput);
@@ -1584,9 +1622,12 @@ async function selectPayerByName(page: Page, payerName: string, projectConfig?: 
     // A broad "BCBS" search can leave the text filled while no result is
     // committed and the provider control remains disabled.
     const searchTerms = payerSearchTerms(payerName, projectConfig);
+    const searchStartedAt = Date.now();
     for (const searchTerm of searchTerms) {
+      logWaystarStage(`selectPayerByName searching "${searchTerm}"`, searchStartedAt);
       await typePayerSearch(page, payerInput, searchTerm);
       const exactSuggestion = await findExactPayerSuggestion(page, payerName, requireExactSuggestionCommit, projectConfig);
+      logWaystarStage(`selectPayerByName search "${searchTerm}" -> ${exactSuggestion ? "exact suggestion" : "no exact suggestion"}`, searchStartedAt);
       if (exactSuggestion) {
         await exactSuggestion.scrollIntoViewIfNeeded().catch(() => {});
         await humanPause(page, 300, 650);
@@ -2408,11 +2449,19 @@ async function selectProviderWithProjectFallback(
   credentials: WaystarCredentials,
   projectConfig?: WaystarPayerProjectConfig,
 ): Promise<void> {
+  const startedAt = Date.now();
+  logWaystarStage("selectProvider started", startedAt);
   try {
     await selectProvider(page, credentials);
-    if (credentials.providerId || credentials.providerName || !projectConfig?.provider) return;
+    if (credentials.providerId || credentials.providerName || !projectConfig?.provider) {
+      logWaystarStage("selectProvider completed", startedAt);
+      return;
+    }
   } catch (error) {
-    if (projectConfig?.allowAutoPopulatedProviderFallback && await isAutoPopulatedProviderReady(page)) return;
+    if (projectConfig?.allowAutoPopulatedProviderFallback && await isAutoPopulatedProviderReady(page)) {
+      logWaystarStage("selectProvider completed via auto-populated provider fallback", startedAt);
+      return;
+    }
     if (!projectConfig?.provider?.id && !projectConfig?.provider?.name) throw error;
   }
 
@@ -2421,6 +2470,7 @@ async function selectProviderWithProjectFallback(
     providerId: projectConfig?.provider?.id,
     providerName: projectConfig?.provider?.name,
   });
+  logWaystarStage("selectProvider completed via project provider fallback", startedAt);
 }
 
 async function isAutoPopulatedProviderReady(page: Page): Promise<boolean> {

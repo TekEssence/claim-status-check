@@ -192,10 +192,37 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
             const fieldRetryCounts = new Map<number, number>();
             for (let rowPosition = 0; rowPosition < batch.rows.length; rowPosition += 1) {
               const row = batch.rows[rowPosition];
+              const rowStartedAt = Date.now();
+              console.log(`[DEBUG] row ${row.originalIndex}: starting Waystar submit (${payer.name}) | +0ms | ${new Date().toISOString()}`);
               const retryRows = new Set([...timeoutRetryCounts.keys(), ...sessionRetryCounts.keys(), ...fieldRetryCounts.keys()]);
               const pendingRetries = [...retryRows].filter((index) => !results.has(index) && !rowErrors.has(index)).length;
-              await context.emit({ type: "progress", completed, total: routing.totalRows, currentRow: row.originalIndex,
-                payerName: payer.name, pendingRetries, stage: retryRows.has(row.originalIndex) ? "retrying" : "processing" });
+              // Progress reporting must not block the next patient's inquiry.
+              // Dispatch this event best-effort, then continue into submitWaystarInquiry.
+              try {
+                const progressPromise = context.emit({
+                  type: "progress",
+                  completed,
+                  total: routing.totalRows,
+                  currentRow: row.originalIndex,
+                  payerName: payer.name,
+                  pendingRetries,
+                  stage: retryRows.has(row.originalIndex) ? "retrying" : "processing",
+                });
+                console.log(
+                  `[DEBUG] row ${row.originalIndex}: start progress emit dispatched; continuing to inquiry`,
+                );
+                void progressPromise.catch((progressError) => {
+                  console.error(
+                    `[DEBUG] row ${row.originalIndex}: start progress emit failed; continuing inquiry`,
+                    progressError,
+                  );
+                });
+              } catch (progressError) {
+                console.error(
+                  `[DEBUG] row ${row.originalIndex}: start progress emit threw; continuing inquiry`,
+                  progressError,
+                );
+              }
               if (context.isCancelled?.()) {
                 await context.log({
                   level: "warn",
@@ -223,7 +250,9 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   }),
                   row,
                 });
+                console.log(`[DEBUG] row ${row.originalIndex}: inquiry finished, payer response captured (+${Date.now() - rowStartedAt}ms)`);
                 let result = applyWaystarResultDefaults(payer.parseResult(payload, row), row);
+                console.log(`[DEBUG] row ${row.originalIndex}: payer response parsed, coverage=${result.coverageStatus} (+${Date.now() - rowStartedAt}ms)`);
                 if (input.projectId === "medrevenue" && payer.id === "medicare") {
                   result = applyMedRevenueMedicareResultMappings(result);
                 }
@@ -311,11 +340,13 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   errorReportLines.push(`${payer.name} row ${row.originalIndex}: ${label} was not captured from ${section}; Eff Date is blank. ${payload.effectiveDateDiagnostic ?? ""}`);
                 }
                 results.set(row.originalIndex, result);
+                console.log(`[DEBUG] row ${row.originalIndex}: emitting result event (+${Date.now() - rowStartedAt}ms)`);
                 await context.emit({
                   type: "eligibility_waystar_result",
                   rowIndex: row.originalIndex,
                   update: toWaystarLiveResult(payer.name, row, result),
                 });
+                console.log(`[DEBUG] row ${row.originalIndex}: result event emitted (+${Date.now() - rowStartedAt}ms)`);
                 const extraction = describeEligibilityExtraction(result);
                 if (extraction.missing.length > 0) {
                   rowsWithMissingData.add(row.originalIndex);
@@ -324,7 +355,9 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                     `Data extracted: ${extraction.extracted.join(", ") || "none"}.`,
                   );
                 }
-                await context.log({
+                // Completion logging is best-effort: it must not block row progress
+                // after the eligibility result has already been captured and emitted.
+                void context.log({
                   level: extraction.missing.length > 0 ? "warn" : "info",
                   message:
                     `${payer.name} eligibility row ${row.originalIndex} completed with ${result.coverageStatus} coverage. ` +
@@ -337,6 +370,11 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                     extractedFields: extraction.extracted,
                     missingFields: extraction.missing,
                   },
+                }).catch((logError) => {
+                  console.warn(
+                    `[DEBUG] row ${row.originalIndex}: eligibility_row_completed log failed; continuing row completion`,
+                    logError,
+                  );
                 });
               } catch (error) {
                 let message = error instanceof Error ? error.message : "Unknown Waystar eligibility automation error.";
@@ -423,11 +461,28 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                 }
               }
 
+              console.log(
+                `[DEBUG] row ${row.originalIndex}: entering row completion; completed=${completed}, total=${routing.totalRows}`,
+              );
               completed = Math.min(completed + 1, routing.totalRows);
-              await context.emit({ type: "progress", completed, total: routing.totalRows, payerName: payer.name,
-                pendingRetries: [...retryRows].filter((index) => !results.has(index) && !rowErrors.has(index)).length });
+              console.log(
+                `[DEBUG] row ${row.originalIndex}: completed counter updated (${completed}/${routing.totalRows})`,
+              );
+
+              // Do not emit a second progress event from the row-completion path.
+              // The next row's existing "processing" progress event reports the
+              // updated completed count. This avoids blocking the batch loop here.
+              console.log(
+                `[DEBUG] row ${row.originalIndex}: skipping completion progress emit; completed=${completed}/${routing.totalRows}`,
+              );
+
+              console.log(`[DEBUG] row ${row.originalIndex}: before publishSnapshot`);
               await publishSnapshot();
+              console.log(`[DEBUG] row ${row.originalIndex}: after publishSnapshot`);
+
+              console.log(`[DEBUG] row ${row.originalIndex}: before closeWaystarInquiryWindows`);
               await closeWaystarInquiryWindows(page);
+              console.log(`[DEBUG] row ${row.originalIndex}: after closeWaystarInquiryWindows`);
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Waystar payer login failed.";
