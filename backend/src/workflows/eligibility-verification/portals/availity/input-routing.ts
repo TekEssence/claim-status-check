@@ -7,7 +7,8 @@ export type AvailityEligibilityPayerId =
   | "van-lang-ipa"
   | "amerigroup"
   | "wellpoint"
-  | "wellcare";
+  | "wellcare"
+  | "superior-healthplan";
 
 export const AVAILITY_ORIGINAL_ROW_FIELD = "__AvailityOriginalRow";
 
@@ -70,6 +71,7 @@ export function resolveAvailityEligibilityInputPayer(payerName: string): Availit
   if (normalized.includes("amerigroup")) return "amerigroup";
   if (normalized.includes("wellcare")) return "wellcare";
   if (normalized.includes("wellpoint")) return "wellpoint";
+  if (normalized.includes("superiorhealthplan")) return "superior-healthplan";
   throw new Error(unsupportedPayerError(payerName));
 }
 
