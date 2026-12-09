@@ -1,8 +1,11 @@
 import * as XLSX from "xlsx";
 import type { Frame, Locator, Page } from "playwright-core";
+import { chooseApexPartnership } from "../../apex-inquiry";
+import { hasApexInNetworkEvidence } from "../../apex-network";
+import { apexNetworkStatus, emptyApexResult, readApexDates } from "../../apex-result";
 import type { AvailityEligibilityPayerWorkflowInput } from "../types";
 import { BCBS_AVAILITY_ELIGIBILITY_SELECTORS as SELECTORS } from "./selectors";
-import { fillAvailityPatientName } from "../patient-name";
+import { fillAvailityPatientName, resolveAvailityPatientName } from "../patient-name";
 export { resolveAvailityPatientName as resolveAvailityWellcarePatientName } from "../patient-name";
 
 const pause = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -39,16 +42,16 @@ async function enterText(
   await pause(options?.afterDelay ?? 350);
 }
 
-async function chooseAutocompleteInput(page: PortalScope, input: Locator, value: string): Promise<void> {
+async function chooseAutocompleteInput(page: PortalScope, input: Locator, value: string, fast = false): Promise<void> {
   await input.waitFor({ state: "visible" });
-  await enterText(input, value);
+  await enterText(input, value, fast ? { typeDelay: 45, afterDelay: 150 } : undefined);
   await page.getByRole("option", { name: new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first().click({ timeout: 10_000 })
     .catch(async () => { await input.press("ArrowDown"); await input.press("Enter"); });
-  await pause(500);
+  await pause(fast ? 150 : 500);
 }
 
-async function chooseAutocomplete(page: PortalScope, selector: string, value: string): Promise<void> {
-  await chooseAutocompleteInput(page, page.locator(selector).first(), value);
+async function chooseAutocomplete(page: PortalScope, selector: string, value: string, fast = false): Promise<void> {
+  await chooseAutocompleteInput(page, page.locator(selector).first(), value, fast);
 }
 
 async function autocompleteSelectionIsPresent(
@@ -75,12 +78,13 @@ async function ensureAutocompleteSelected(
   page: PortalScope,
   selector: string,
   value: string,
+  fast = false,
 ): Promise<void> {
   if (await autocompleteSelectionIsPresent(page, selector, value)) return;
   let lastError: unknown;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      await chooseAutocomplete(page, selector, value);
+      await chooseAutocomplete(page, selector, value, fast);
       if (await autocompleteSelectionIsPresent(page, selector, value)) return;
       throw new Error(`Selection did not retain "${value}".`);
     } catch (error) {
@@ -121,11 +125,11 @@ async function ensureProviderSelected(
   }
 }
 
-async function ensureHealthBenefitPlanCoverage(page: PortalScope): Promise<void> {
+async function ensureHealthBenefitPlanCoverage(page: PortalScope, fast = false): Promise<void> {
   const serviceType = page.locator(SELECTORS.inquiryForm.serviceType).first();
   await serviceType.waitFor({ state: "visible" });
   if (await autocompleteSelectionIsPresent(page, SELECTORS.inquiryForm.serviceType, "Health Benefit Plan Coverage - 30")) return;
-  await ensureAutocompleteSelected(page, SELECTORS.inquiryForm.serviceType, "Health Benefit Plan Coverage - 30");
+  await ensureAutocompleteSelected(page, SELECTORS.inquiryForm.serviceType, "Health Benefit Plan Coverage - 30", fast);
 }
 
 async function chooseProviderType(page: PortalScope, value: string): Promise<void> {
@@ -192,7 +196,14 @@ async function findVisibleScope(rootPage: Page, selector: string, timeout: numbe
   return null;
 }
 
-async function openInquiry(rootPage: Page, attempt = 1): Promise<PortalScope> {
+async function openInquiry(rootPage: Page, attempt = 1, preferNewRequest = false): Promise<PortalScope> {
+  if (preferNewRequest) {
+    const result = await findVisibleScope(rootPage, SELECTORS.results.newRequest, 750);
+    if (result && await clickFirstVisible(result, SELECTORS.results.newRequest)) {
+      const form = await findVisibleScope(rootPage, SELECTORS.payerSelection.payer, 30_000);
+      if (form) return form;
+    }
+  }
   const existingForm = await findVisibleScope(rootPage, SELECTORS.payerSelection.payer, 3_000);
   if (existingForm) return existingForm;
 
@@ -312,7 +323,7 @@ async function findDobPickerContainer(page: PortalScope): Promise<Locator> {
   throw new Error("Date of Birth date-picker widget was not found near its label.");
 }
 
-async function enterDob(page: PortalScope, value: string): Promise<void> {
+async function enterDob(page: PortalScope, value: string, fast = false): Promise<void> {
   const dob = normalizeAvailityDob(value);
   const dobContainer = await findDobPickerContainer(page);
 
@@ -324,8 +335,8 @@ async function enterDob(page: PortalScope, value: string): Promise<void> {
 
   const fillSpinbutton = async (field: Locator, digits: string) => {
     await field.click();
-    await field.pressSequentially(digits, { delay: 120 });
-    await pause(200);
+    await field.pressSequentially(digits, { delay: fast ? 80 : 120 });
+    await pause(fast ? 100 : 200);
   };
 
   await fillSpinbutton(monthField, dob.month);
@@ -449,7 +460,7 @@ async function readLabeledResultValue(page: PortalScope, selector: string, label
   }
   return "";
 }
-async function readSelectedNetwork(page: PortalScope): Promise<string> {
+async function readSelectedNetwork(page: PortalScope, requireSelection = false): Promise<string> {
   const label = page.locator(SELECTORS.results.filterByNetworkLabel).first();
   if (!await tryWaitVisible(label, 750)) return "";
   let container = label.locator("xpath=..");
@@ -470,7 +481,7 @@ async function readSelectedNetwork(page: PortalScope): Promise<string> {
         }).catch(() => false);
         if (selected) return /^all networks?$/i.test(text) ? "" : text;
       }
-      if (fallback) return /^all networks?$/i.test(fallback) ? "" : fallback;
+      if (fallback && !requireSelection) return /^all networks?$/i.test(fallback) ? "" : fallback;
     }
     container = container.locator("xpath=..");
   }
@@ -736,6 +747,10 @@ export function extractAvailityPortalError(text: string): string {
   ].filter(Boolean).join("; ");
   return details ? `${connectionProblem} (${details})` : connectionProblem;
 }
+export function isAvailitySubscriberProblem(text: string): boolean {
+  const message = text.replace(/\s+/g, " ");
+  return /(?:subscriber\b.{0,160}\b(?:not found|problem|error|invalid|mismatch|does not match|unable to verify|could not be found|could not be located)|(?:problem|error|no match)\b.{0,80}\bsubscriber|(?:unable|cannot|could not|failed)\s+to\s+(?:find|locate|verify|identify)\s+(?:the\s+)?subscriber|no\s+(?:matching\s+)?subscriber\b|(?:invalid\s*\/\s*missing|invalid|missing)\s+subscriber(?:\s*\/\s*insured)?\s+name\b)/i.test(message);
+}
 export function hasUsableEligibilityResult(text: string): boolean {
   return /Member\s*Status\s*:?\s*(?:Active|Inactive)\b|(?:Active|Inactive)\s+Coverage\b/i.test(text);
 }
@@ -752,7 +767,7 @@ async function revealEligibilityBenefits(scope: PortalScope): Promise<void> {
   }).catch(() => {});
 }
 
-async function readStableResultText(scope: PortalScope, timeout = resultReadyTimeout): Promise<string> {
+async function readStableResultText(scope: PortalScope, timeout = resultReadyTimeout, apex = false): Promise<{ text: string; subscriberProblem: boolean }> {
   const body = scope.locator("body");
   const deadline = Date.now() + timeout;
   let previous = "";
@@ -766,17 +781,18 @@ async function readStableResultText(scope: PortalScope, timeout = resultReadyTim
     const complete = await body.textContent({ timeout: 1_500 }).catch(() => "");
     const current = `${visible}\n${complete || ""}`;
     const portalError = extractAvailityPortalError(current);
-    if (portalError) return current;
+    if (portalError) return { text: current, subscriberProblem: false };
+    if (apex && isAvailitySubscriberProblem(visible)) return { text: current, subscriberProblem: true };
     const ready = hasUsableEligibilityResult(current);
 
     if (ready && current === previous) stableReadyReads += 1;
     else stableReadyReads = 0;
     if (current) latest = current;
     previous = current;
-    if (stableReadyReads >= 2) return current;
+    if (stableReadyReads >= 2) return { text: current, subscriberProblem: false };
     await pause(500);
   } while (Date.now() < deadline);
-  return latest;
+  return { text: latest, subscriberProblem: false };
 }
 
 export function parsePlanBeginDate(text: string): string {
@@ -834,7 +850,7 @@ export function parseAvailitySnapshotBasics(text: string): SnapshotBasics {
     planType,
   };
 }
-async function findResultScope(rootPage: Page, timeout: number): Promise<PortalScope | null> {
+async function findResultScope(rootPage: Page, timeout: number, apex = false): Promise<PortalScope | null> {
   const markers = [
     SELECTORS.results.newRequest,
     SELECTORS.results.memberStatusLabel,
@@ -845,7 +861,13 @@ async function findResultScope(rootPage: Page, timeout: number): Promise<PortalS
   ];
   const deadline = Date.now() + timeout;
   do {
-    for (const scope of currentAvailityScopes(rootPage)) {
+    const scopes = currentAvailityScopes(rootPage);
+    if (apex) {
+      for (const scope of scopes) {
+        if (isAvailitySubscriberProblem(await scope.locator("body").innerText({ timeout: 1_000 }).catch(() => ""))) return scope;
+      }
+    }
+    for (const scope of scopes) {
       for (const marker of markers) {
         if (await scope.locator(marker).first().isVisible().catch(() => false)) return scope;
       }
@@ -879,6 +901,7 @@ async function emitRowScreenshot(context: AvailityEligibilityPayerWorkflowInput[
 }
 
 type BcbsAvailityEligibilityWorkflowOptions = {
+  apex?: boolean;
   payerSelection?: string;
   skipProviderType?: boolean;
   skipPlaceOfService?: boolean;
@@ -926,42 +949,71 @@ export async function runBcbsAvailityEligibilityWorkflow(
 
       await context.log({ level: "info", message: `Row ${excelRow}: entering patient eligibility data.`, eventName: "eligibility_availity_row_started", rowIndex: excelRow });
       const payerName = options.payerSelection || findValue(row, ["Payer Portal", "Payer Code"]) || "BCBSTX";
-      await ensureAutocompleteSelected(portal, SELECTORS.payerSelection.payer, payerName);
-      await ensureProviderSelected(portal, "DAO, THUAN DUC");
+      const patientName = resolveAvailityPatientName(row);
+      const nameAttempts = options.apex ? [
+        { ...row, "Patient First Name": patientName.firstName, "Patient Last Name": patientName.lastName },
+        { ...row, "Patient First Name": patientName.lastName, "Patient Last Name": patientName.firstName },
+      ] : [row];
+      let resultText = "";
+      let subscriberProblem = false;
+      for (const [attempt, patient] of nameAttempts.entries()) {
+      if (attempt > 0) portal = await openInquiry(page, 1, options.apex);
+      if (options.apex) await chooseApexPartnership(portal, "Organization");
+      await ensureAutocompleteSelected(portal, SELECTORS.payerSelection.payer, payerName, options.apex);
+      if (options.apex) await chooseApexPartnership(portal, "Provider");
+      else await ensureProviderSelected(portal, "DAO, THUAN DUC");
       if (!options.skipProviderType) {
         await chooseProviderType(portal, findValue(row, ["Provider Type"]) || "Professional");
       }
-      await fillAvailityPatientName(portal, row, options.requirePatientName);
-      await enterText(portal.locator(SELECTORS.inquiryForm.memberId).first(), memberId);
-      await enterDob(portal, dob);
+      await fillAvailityPatientName(portal, patient, options.requirePatientName, options.apex, options.apex);
+      const memberIdInput = portal.locator(SELECTORS.inquiryForm.memberId);
+      const patientIdInput = options.apex
+        ? memberIdInput.or(portal.getByLabel(/^Patient ID\s*\*?$/i)).filter({ visible: true })
+        : memberIdInput;
+      await enterText(patientIdInput.first(), memberId, options.apex ? { typeDelay: 45, afterDelay: 150 } : undefined);
+      await enterDob(portal, dob, options.apex);
       for (const tip of await portal.locator(SELECTORS.inquiryForm.dismissTips).all()) await tip.click().catch(() => {});
       if (!options.skipPlaceOfService) {
-        await chooseAutocomplete(portal, SELECTORS.inquiryForm.placeOfService, findValue(row, ["Place of Service"]) || "Office");
+        await chooseAutocomplete(portal, SELECTORS.inquiryForm.placeOfService, findValue(row, ["Place of Service"]) || "Office", options.apex);
       }
       if (options.ensureHealthBenefitPlanCoverage) {
-        await ensureHealthBenefitPlanCoverage(portal);
+        await ensureHealthBenefitPlanCoverage(portal, options.apex);
       } else {
-        await chooseAutocomplete(portal, SELECTORS.inquiryForm.serviceType, findValue(row, ["Benefit Service Type", "Service Type"]) || "Health Benefit Plan Coverage - 30");
+        await chooseAutocomplete(portal, SELECTORS.inquiryForm.serviceType, findValue(row, ["Benefit Service Type", "Service Type"]) || "Health Benefit Plan Coverage - 30", options.apex);
       }
 
       const submit = portal.locator(SELECTORS.inquiryForm.submit).first();
       await submit.waitFor({ state: "visible" });
       if (await submit.isDisabled()) throw new Error("The inquiry is incomplete and Submit is disabled.");
-      await pause(700);
+      await pause(options.apex ? 250 : 700);
       await submit.click();
 
-      const resultScope = await findResultScope(page, 60_000);
-      if (!resultScope) throw new Error("No eligibility result appeared in any open page or iframe after Submit.");
+      const resultScope = await findResultScope(page, 60_000, options.apex);
+      if (!resultScope) {
+        throw new Error("No eligibility result appeared in any open page or iframe after Submit.");
+      }
       portal = resultScope;
       await context.log({ level: "info", message: `Row ${excelRow}: response opened; extracting available fields.`, eventName: "eligibility_availity_result_opened", rowIndex: excelRow });
 
 
-      const resultText = await readStableResultText(portal);
+      const response = await readStableResultText(portal, resultReadyTimeout, options.apex);
+      resultText = response.text;
+      subscriberProblem = response.subscriberProblem;
+      if (subscriberProblem
+        && attempt < nameAttempts.length - 1) {
+        await context.log({ level: "warn", message: `Row ${excelRow}: Availity reported a subscriber error; retrying with the other input name order.`, eventName: "eligibility_availity_subscriber_retry", rowIndex: excelRow });
+        continue;
+      }
+      break;
+      }
       const portalError = extractAvailityPortalError(resultText);
       if (portalError) {
         throw new Error(`${portalError} Skipping this claim.`);
       }
       if (!hasUsableEligibilityResult(resultText)) {
+        if (options.apex && subscriberProblem) {
+          throw new Error("Availity could not match the subscriber with either input name order.");
+        }
         throw new Error(`The Availity response did not finish loading an Active or Inactive Member Status within ${Math.round(resultReadyTimeout / 1000)} seconds.`);
       }
       const snapshot = parseAvailitySnapshotBasics(resultText);
@@ -975,17 +1027,38 @@ export async function runBcbsAvailityEligibilityWorkflow(
         ? parseWellcareEligibilityFallbacks(resultText)
         : { eligibilityBeginDate: "", healthCareFacilityName: "", insuranceType: "" };
       const planBeginDate = options.usePlanBeginDateFallback ? parsePlanBeginDate(resultText) : "";
-      let { otherInsurance, otherInsuranceEffectiveDate } = await readOtherInsurance(portal);
+      let { otherInsurance, otherInsuranceEffectiveDate } = options.apex
+        ? { otherInsurance: "", otherInsuranceEffectiveDate: "" }
+        : await readOtherInsurance(portal);
       if (!otherInsurance && wellcareFallbacks.healthCareFacilityName) {
         otherInsurance = wellcareFallbacks.healthCareFacilityName;
         otherInsuranceEffectiveDate = "";
       }
       const relationship = await readRelationshipToSubscriber(portal) || snapshot.relationship;
-      const insuranceType = await readLabeledResultValue(portal, SELECTORS.results.insuranceTypeLabel, "Insurance Type") || snapshot.insuranceType || wellcareFallbacks.insuranceType;
+      const insuranceType = options.apex ? "" : await readLabeledResultValue(portal, SELECTORS.results.insuranceTypeLabel, "Insurance Type") || snapshot.insuranceType || wellcareFallbacks.insuranceType;
       const planType = await readLabeledResultValue(portal, SELECTORS.results.planProductLabel, "Plan / Product") || snapshot.planType;
-      const coverageStatus = locatedCoverageStatus || snapshot.coverageStatus.toLowerCase();
+      const status = locatedCoverageStatus || snapshot.coverageStatus.toLowerCase();
+      const coverageStatus = status ? status[0].toUpperCase() + status.slice(1) : "";
       const effectiveDate = payerOverrides.effectiveDate || locatedDates.effectiveDate || snapshot.effectiveDate || coverageBenefitDates.effectiveDate || wellcareFallbacks.eligibilityBeginDate || planBeginDate;
       const endDate = payerOverrides.endDate || locatedDates.endDate || snapshot.endDate || coverageBenefitDates.endDate;
+      if (options.apex) {
+        const apexDates = readApexDates(resultText);
+        const result: typeof emptyApexResult = {
+          "Coverage Status": coverageStatus,
+          "Eff Date": apexDates.effectiveDate || effectiveDate,
+          "Termed date": apexDates.endDate || endDate,
+          "Relationship to Subscriber": relationship,
+          "Plan Type": planType,
+          "In Network / Out of Network": await hasApexInNetworkEvidence(portal)
+            ? "In Network"
+            : apexNetworkStatus(await readSelectedNetwork(portal, true)),
+        };
+        outputRows.push({ ...row, ...result });
+        await context.emit({ type: "eligibility_availity_result", update: result, rowIndex: excelRow });
+        await context.log({ level: "info", message: `Row ${excelRow}: eligibility extracted.`, eventName: "eligibility_availity_row_complete", rowIndex: excelRow });
+        previousFailed = false;
+        continue;
+      }
       const network = await readSelectedNetwork(portal);
       if (/\bhmo\b/i.test(insuranceType) && !otherInsurance) {
         otherInsurance = await readPrimaryCareProvider(portal);
@@ -1001,7 +1074,7 @@ export async function runBcbsAvailityEligibilityWorkflow(
       if (payerOverrides.coinsurance !== undefined) benefits.coinsurance = payerOverrides.coinsurance;
       if (payerOverrides.copay !== undefined) benefits.copay = payerOverrides.copay;
       const result = {
-        "Coverage Status": coverageStatus ? coverageStatus[0].toUpperCase() + coverageStatus.slice(1) : "",
+        "Coverage Status": coverageStatus,
         "Eff Date": effectiveDate,
         "End Date": endDate,
         "Other Ins": otherInsurance,
@@ -1030,7 +1103,7 @@ export async function runBcbsAvailityEligibilityWorkflow(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errors.push(`Row ${excelRow}: ${message}`);
-      outputRows.push({ ...row, ...blankOutput(), Error: message });
+      outputRows.push({ ...row, ...(options.apex ? emptyApexResult : blankOutput()), Error: message });
       await context.log({ level: "error", message: `Row ${excelRow}: ${message}`, eventName: "eligibility_availity_row_failed", rowIndex: excelRow });
       await emitRowScreenshot(context, page, index);
       previousFailed = true;

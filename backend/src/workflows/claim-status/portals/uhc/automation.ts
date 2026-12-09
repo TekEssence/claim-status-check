@@ -25,20 +25,23 @@ const SEL = {
   // Step 1 — Sign In page (username only)
   // <input id="username" data-testid="username" type="text">
   // <button id="btnLogin">Continue</button>
-  STEP1_USERNAME:   'input#username',
-  STEP1_CONTINUE:   'button#btnLogin',
+  STEP1_USERNAME:   'input#username, input[data-cy="data-username-field"], input[data-testid="username"], input[name="username"]',
+  STEP1_CONTINUE:   'button#btnLogin, button[data-cy="data-btnLogin"], button[data-testid="btnLogin"]',
 
   // Step 2 — Password page
   // <input id="login-pwd" data-testid="login-pwd" type="password">
   // <button id="btnLogin">Continue</button>  (same ID, different page)
+  STEP2_PASSWORD:   'input#login-pwd, input[data-cy="data-login-pwd-field"], input[data-cy="data-password-field"], input[data-testid="login-pwd"], input[name="password"], input[type="password"]',
+  STEP2_CONTINUE:   'button#btnLogin, button[data-cy="data-btnLogin"], button[data-testid="btnLogin"]',
 
-  STEP2_PASSWORD:   'input#login-pwd',
-  STEP2_CONTINUE:   'button#btnLogin',
+  //Step 3 - Minimax / MedRevenu combined method selection
+  // UHC now presents both Microsoft Authenticator and Via Text Message buttons on Step 3a
+  // We support both paths with fallback selectors
 
-  //Step 3 - Minimax
   // Step 3a — Verify Identity (method selection)
-  // <button id="totp">Via Microsoft Authenticator</button>
-  STEP3_TOTP_BTN:   'button#totp',
+  // Try TOTP (Microsoft Authenticator) first, then Text Message as fallback
+  STEP3_TOTP_BTN:   'button#totp, button#textMsg, button[data-cy="data-textMsg-field"]',
+  STEP3_TEXT_MSG_BTN: 'button#textMsg, button[data-cy="data-textMsg-field"], button:has-text("Via Text Message"), button#totp',
 
   // Step 3b — Authenticator Code page
   // <input id="totp" data-testid="totp" maxlength="6">
@@ -46,16 +49,12 @@ const SEL = {
   STEP3_CODE_INPUT: 'input#totp',
   STEP3_VERIFY:     'button#btnVerify',
 
-  //Step 3 - MedRevenu
-  // Step 3a — Verify Identity (method selection)
-  STEP3_TEXT_MSG_BTN: 'button#textMsg, button[data-cy="data-textMsg-field"], button:has-text("Via Text Message")',
-
-  // Step 3b — Authenticator Code page
-  STEP3_SMS_INPUT: 'input#otpBox',
-  STEP3_SMS_PAGE: '#rbaViaTextMsg, input#otpBox, [data-testid="otpBox"]',
-
+  // Step 3b — SMS OTP page (MedRevenu path)
+  // <input id="otpBox" data-cy="data-otpBox-field" data-testid="otpBox">
+  // <button id="continuebtn">Continue</button>
+  STEP3_SMS_INPUT: 'input#otpBox, input[data-cy="data-otpBox-field"], input[data-testid="otpBox"]',
+  STEP3_SMS_PAGE: '#rbaViaTextMsg, input#otpBox, input[data-cy="data-otpBox-field"], input[data-testid="otpBox"]',
   STEP3_SMS_CONTINUE: 'button#continuebtn',
-
 
   // Post-login: dashboard indicator
   CLAIMS_NAV: '[data-testid="claims-and-payments-link"]',
@@ -1348,11 +1347,31 @@ async function login(
   // Page HTML: <input id="login-pwd"> <button id="btnLogin">
   // ══════════════════════════════════════════════════════════════════════════
   await log('  📋 Step 2/3 — Password page: entering password...');
+  await log(`  🔑 Password loaded from Excel (${password.length} character${password.length === 1 ? '' : 's'}).`);
   try {
     if (!await waitForSelectorInStages(page, SEL.STEP2_PASSWORD, { label: 'login password field', totalTimeoutMs: 30_000 }, log)) {
       throw new Error('staged wait timed out');
     }
   } catch {
+    // Diagnose what actually rendered instead of the password field.
+    try {
+      await log(`  🔎 Step 2 diagnostics: url=${page.url()}`);
+      const inputs = await page.locator('input').evaluateAll((els) =>
+        els
+          .filter((el) => {
+            const style = window.getComputedStyle(el);
+            const box = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && box.width > 0 && box.height > 0;
+          })
+          .map((el) => {
+            const input = el as HTMLInputElement;
+            return `#${input.id || '-'}[type=${input.type || '-'}][name=${input.getAttribute('name') || '-'}][data-cy=${input.getAttribute('data-cy') || '-'}]`;
+          })
+      ).catch(() => [] as string[]);
+      await log(`  🔎 Step 2 diagnostics: visible inputs=${inputs.join(' | ') || 'none'}`);
+      const bodyPreview = await page.locator('body').innerText({ timeout: 2_000 }).catch(() => '');
+      await log(`  🔎 Step 2 diagnostics: page text="${bodyPreview.replace(/\s+/g, ' ').slice(0, 300)}"`);
+    } catch { /* ignore diagnostic errors */ }
     await failWithDiagnostics(
       'Step 2 failed: Password page did not appear — input#login-pwd not found after 30s.'
     );
@@ -1442,13 +1461,17 @@ async function login(
     }
   }
 
-  // STEP 3a - Verify Identity page: Minimax uses Authenticator, MedRevenu uses Text Message.
+  // STEP 3a - Verify Identity page: the portal may present Microsoft Authenticator,
+  // Via Text Message, or both. Click whichever method button is available, then
+  // detect which code-entry page actually appeared so Step 3b uses the right flow.
   const isMedRevenuStep3 = normalizeOptionText(clientType) === 'medrevenu';
-  await log(`  Step 3/3 - Verify Identity: selecting ${isMedRevenuStep3 ? 'Text Message' : 'Microsoft Authenticator'}...`);
-  try {
-    const methodButton = isMedRevenuStep3 ? SEL.STEP3_TEXT_MSG_BTN : SEL.STEP3_TOTP_BTN;
-    const methodLabel = isMedRevenuStep3 ? 'Via Text Message (Step 3a)' : 'Via Microsoft Authenticator (Step 3a)';
+  const preferredLabel = isMedRevenuStep3 ? 'Via Text Message' : 'Microsoft Authenticator';
+  await log(`  Step 3/3 - Verify Identity: selecting ${preferredLabel}...`);
 
+  const methodButton = isMedRevenuStep3 ? SEL.STEP3_TEXT_MSG_BTN : SEL.STEP3_TOTP_BTN;
+  const methodLabel = isMedRevenuStep3 ? 'Via Text Message (Step 3a)' : 'Microsoft Authenticator / Text Message (Step 3a)';
+
+  try {
     await clickWithRetry(
       page,
       methodButton,
@@ -1457,23 +1480,47 @@ async function login(
         maxAttempts: 3,
         retryDelayMs: 2000,
         disappearsSel: methodButton,
-        appearsSel: isMedRevenuStep3 ? SEL.STEP3_SMS_PAGE : SEL.STEP3_CODE_INPUT,
+        // Accept either code-entry page as confirmation that the click worked.
+        appearsSel: `${SEL.STEP3_CODE_INPUT}, ${SEL.STEP3_SMS_INPUT}`,
       },
       log
     );
-    if (isMedRevenuStep3) {
-      await log('  Waiting 10 seconds for SMS OTP page to finish loading after Via Text Message click...');
-      await page.waitForTimeout(10_000);
-    }
-    await log(`  Step 3a complete (${isMedRevenuStep3 ? 'Text Message' : 'Microsoft Authenticator'} selected).`);
   } catch {
     await failWithDiagnostics(
-      `Step 3a failed: ${isMedRevenuStep3 ? 'Via Text Message' : 'Via Microsoft Authenticator'} button could not be clicked.`
+      `Step 3a failed: ${methodLabel} button could not be clicked.`
     );
   }
 
-  // STEP 3b - Enter OTP and continue.
-  if (isMedRevenuStep3) {
+  // Detect which code-entry page actually appeared after the method button click.
+  // The SMS page can take several seconds to render, so wait for either field.
+  const codePageAppeared = await waitForSelectorInStages(
+    page,
+    `${SEL.STEP3_CODE_INPUT}, ${SEL.STEP3_SMS_INPUT}`,
+    { label: 'verification code field', totalTimeoutMs: 30_000 },
+    log
+  );
+
+  const totpPageVisible = await page.locator(SEL.STEP3_CODE_INPUT).first().isVisible().catch(() => false);
+  const smsPageVisible = await page.locator(SEL.STEP3_SMS_INPUT).first().isVisible().catch(() => false);
+
+  let authMethod: 'totp' | 'sms';
+  if (smsPageVisible && !totpPageVisible) {
+    authMethod = 'sms';
+    await log('  Step 3a complete (Via Text Message OTP page detected).');
+    await log('  Waiting 10 seconds for SMS OTP page to finish loading...');
+    await page.waitForTimeout(10_000);
+  } else if (totpPageVisible) {
+    authMethod = 'totp';
+    await log('  Step 3a complete (Microsoft Authenticator page detected).');
+  } else {
+    await failWithDiagnostics(
+      `Step 3a failed: Could not detect authentication code page after clicking the method button (codePageAppeared=${codePageAppeared}).`
+    );
+    throw new Error('Unreachable: failWithDiagnostics should have thrown.');
+  }
+
+  // STEP 3b - Enter the verification code and continue based on detected method.
+  if (authMethod === 'sms') {
     await log('  Step 3b - Waiting for SMS OTP page...');
 
     try {
@@ -1785,7 +1832,9 @@ export function normalizeUhcInputDate(value: unknown, options: { allowHistorical
   const month = Number(match[1]);
   const day = Number(match[2]);
   const year = match[3].length === 2 ? 2000 + Number(match[3]) : Number(match[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31 || year < 2000 || year > 2100) return '';
+  // Date of birth values are historical; only service dates are constrained to 2000+.
+  const minYear = options.allowHistoricalSerial ? 1900 : 2000;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || year < minYear || year > 2100) return '';
 
   const date = new Date(Date.UTC(year, month - 1, day));
   if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return '';

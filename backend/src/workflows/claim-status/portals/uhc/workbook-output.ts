@@ -109,6 +109,49 @@ function findExactColumn(headerRow: ExcelJS.Row, aliases: string[]): number {
   return found;
 }
 
+const SERVICE_DATE_HEADER_ALIASES = [
+  "service date",
+  "date of service",
+  "service date from",
+  "service start date",
+  "first service date",
+  "claim service date",
+  "dos from",
+  "from dos",
+  "service from date",
+  "dos",
+];
+
+function findServiceDateColumn(headerRow: ExcelJS.Row): number {
+  // Prefer an explicit "Service Date" / "Date of Service" column over any DOS variant.
+  const exactServiceDate = findExactColumn(headerRow, [
+    "service date",
+    "date of service",
+    "service date from",
+    "service start date",
+    "first service date",
+    "claim service date",
+  ]);
+  if (exactServiceDate) return exactServiceDate;
+
+  // Otherwise accept a plain "DOS" column.
+  const exactDos = findExactColumn(headerRow, ["dos"]);
+  if (exactDos) return exactDos;
+
+  // Fallback: normalized include match, but never select an "Episode DOS" column.
+  const aliases = SERVICE_DATE_HEADER_ALIASES.map(normalizeHeader);
+  let found = 0;
+  headerRow.eachCell((cell, colNum) => {
+    if (found) return;
+    const normalized = normalizeHeader(cellText(cell.value));
+    if (!normalized || normalized.includes("episode")) return;
+    if (aliases.some((alias) => normalized === alias || normalized.includes(alias))) {
+      found = colNum;
+    }
+  });
+  return found;
+}
+
 function ensureBotHeaders(worksheet: ExcelJS.Worksheet): Map<string, number> {
   const headerRow = worksheet.getRow(1);
   const headerMap = new Map<string, number>();
@@ -168,17 +211,7 @@ export function parseUhcClaimRows(
     "birth date",
     "birth",
   ]);
-  const serviceDateCol = findExactColumn(headerRow, ["dos"]) || findColumn(headerRow, [
-    "service date",
-    "date of service",
-    "dos",
-    "dos from",
-    "from dos",
-    "service from date",
-    "service start date",
-    "first service date",
-    "claim service date",
-  ]);
+  const serviceDateCol = findServiceDateColumn(headerRow);
   const patientCol = findColumn(headerRow, ["patient", "patient name", "member name", "subscriber name", "name"]);
   const firstNameCol = findColumn(headerRow, ["first name", "patient first name", "member first name", "subscriber first name"]);
   const lastNameCol = findColumn(headerRow, ["last name", "patient last name", "member last name", "subscriber last name"]);

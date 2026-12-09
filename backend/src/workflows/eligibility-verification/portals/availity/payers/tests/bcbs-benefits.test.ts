@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractAvailityPortalError, hasUsableEligibilityResult, normalizeAvailityDob, parseAvailityBcbsBenefits, parseAvailitySnapshotBasics } from "../bcbs/workflow";
+import { extractAvailityPortalError, hasUsableEligibilityResult, isAvailitySubscriberProblem, normalizeAvailityDob, parseAvailityBcbsBenefits, parseAvailitySnapshotBasics } from "../bcbs/workflow";
+
+test("recognizes subscriber lookup failures for Apex name retries", () => {
+  assert.equal(isAvailitySubscriberProblem("Subscriber not found for the entered details"), true);
+  assert.equal(isAvailitySubscriberProblem("Problem with subscriber information"), true);
+  assert.equal(isAvailitySubscriberProblem("Subscriber information\n could not be located"), true);
+  assert.equal(isAvailitySubscriberProblem("Unable to find subscriber"), true);
+  assert.equal(isAvailitySubscriberProblem("Invalid/Missing Subscriber/Insured Name - Please Correct and Resubmit"), true);
+  assert.equal(isAvailitySubscriberProblem("Invalid/Missing\nSubscriber/Insured Name - Please Correct and Resubmit"), true);
+  assert.equal(isAvailitySubscriberProblem("Member Status: Active"), false);
+  assert.equal(isAvailitySubscriberProblem("Subscriber information is loading"), false);
+});
 
 test("reads Individual calendar-year and Year to Date values and ignores family/remaining", () => {
   const result = parseAvailityBcbsBenefits(`
