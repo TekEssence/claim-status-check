@@ -22,3 +22,11 @@ test('UHC rejects invalid calendar dates and malformed timestamps', () => {
     assert.equal(normalizeUhcInputDate(value), '');
   }
 });
+
+test('UHC accepts historical DOB years when allowHistoricalSerial is set', () => {
+  assert.equal(normalizeUhcInputDate('11/12/1940', { allowHistoricalSerial: true }), '11/12/1940');
+  assert.equal(normalizeUhcInputDate('8/23/1958', { allowHistoricalSerial: true }), '08/23/1958');
+  assert.equal(normalizeUhcInputDate('1/2/1900', { allowHistoricalSerial: true }), '01/02/1900');
+  // Service dates (without allowHistoricalSerial) still reject pre-2000 years.
+  assert.equal(normalizeUhcInputDate('11/12/1940'), '');
+});

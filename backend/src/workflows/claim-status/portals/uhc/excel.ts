@@ -63,6 +63,19 @@ function parseMoneyCellValue(value: unknown): number | null {
 function getCellText(cell: ExcelJS.Cell): string {
   const val = cell.value;
   if (val === null || val === undefined) return '';
+  // Formula object: { formula, result } — use the cached result.
+  if (typeof val === 'object' && 'result' in (val as object)) {
+    const result = (val as { result?: unknown }).result;
+    if (result === null || result === undefined) return '';
+    if (result instanceof Date) {
+      const m = String(result.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(result.getUTCDate()).padStart(2, '0');
+      const y = result.getUTCFullYear();
+      return `${m}/${d}/${y}`;
+    }
+    if (typeof result === 'object' && 'error' in (result as object)) return '';
+    return String(result).trim();
+  }
   // Hyperlink object: { text, hyperlink }
   if (typeof val === 'object' && 'text' in (val as object)) {
     return String((val as { text: unknown }).text ?? '').trim();
