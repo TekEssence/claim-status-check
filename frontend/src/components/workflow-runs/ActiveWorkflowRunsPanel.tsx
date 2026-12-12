@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { cancelScrapeJob, getScrapeJobDownload, isAwsWorkflowMode, listScrapeJobs, type ScrapeJobSummary } from "../../api/scrape-jobs-api";
 import { cancelAutomationJob, listAutomationJobs } from "../../api/automation-jobs-api";
 
@@ -89,9 +89,11 @@ function normalizeClaimJob(job: ScrapeJobSummary): WorkflowRun {
 export function ActiveWorkflowRunsPanel({
   currentWorkflowId,
   currentPortalId,
+  scopeToCurrentPortal = false,
 }: {
   currentWorkflowId?: string;
   currentPortalId?: string;
+  scopeToCurrentPortal?: boolean;
 }) {
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
   const [loading, setLoading] = useState(false);
@@ -126,13 +128,14 @@ export function ActiveWorkflowRunsPanel({
     }
 
     try {
+      const awsMode = isAwsWorkflowMode();
       const [claimJobs, automationJobs] = await Promise.all([
         listScrapeJobs(50),
-        isAwsWorkflowMode() ? Promise.resolve([]) : listAutomationJobs(50),
+        awsMode ? Promise.resolve([]) : listAutomationJobs(50),
       ]);
 
       const combinedRuns: WorkflowRun[] = [
-          ...claimJobs.map(normalizeClaimJob),
+          ...claimJobs.filter((job) => awsMode || !job.workflowId || job.workflowId === "claim-status").map(normalizeClaimJob),
           ...automationJobs.map((job) => ({
             jobId: job.jobId,
             workflowId: job.workflowId,
@@ -179,8 +182,10 @@ export function ActiveWorkflowRunsPanel({
     };
   }, []);
 
-  const visibleRuns = useMemo(() => runs, [runs]);
-  const currentScopeLabel = currentWorkflowId || currentPortalId ? " across your account" : "";
+  const visibleRuns = scopeToCurrentPortal
+    ? runs.filter((run) => run.workflowId === currentWorkflowId && run.portalId === currentPortalId)
+    : runs;
+  const currentScopeLabel = scopeToCurrentPortal ? " for this portal" : " across your account";
 
   return (
     <section className="mt-5 rounded-[1.5rem] border border-sky-100 bg-white/92 p-5 shadow-[0_16px_36px_rgba(148,163,184,0.12)]">

@@ -5,6 +5,7 @@ import {
   automationJobs,
 } from "@/db/schema/automation-jobs";
 import type { WorkflowId } from "@/backend/src/workflows/types";
+import { getScrapeJob } from "@/backend/src/jobs/job-store";
 import { appendLocalArtifact, expandLocalArtifacts } from "./artifacts";
 
 export type AutomationJobStatus =
@@ -232,7 +233,7 @@ export async function updateAutomationJob(params: {
 // List polling needs summaries only; never hydrate every job's logs/artifacts.
 export async function listAutomationJobSummariesForUser(userId: string, limit = 25) {
   const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(Math.trunc(limit), 100)) : 25;
-  return runDbWithRetry((db) => db.select({
+  const jobs = await runDbWithRetry((db) => db.select({
     jobId: automationJobs.jobId,
     workflowId: automationJobs.workflowId,
     portalId: automationJobs.portalId,
@@ -250,4 +251,16 @@ export async function listAutomationJobSummariesForUser(userId: string, limit = 
     .where(eq(automationJobs.userId, userId))
     .orderBy(desc(automationJobs.updatedAt))
     .limit(safeLimit));
+  if (process.env.NODE_ENV !== "development") return jobs;
+
+  // Local runs execute in this process. A restart can leave a running database row behind.
+  return jobs.map((job) => {
+    if (!(job.status === "running" || job.status === "cancelling" || job.status === "waiting_resume")
+      || job.workflowId === "claim-status") return job;
+    const live = getScrapeJob(job.jobId);
+    if (live?.status === "running") return job;
+    const status = live?.status === "done" ? "completed"
+      : live?.status === "cancelled" || (!live && job.status === "cancelling") ? "cancelled" : "failed";
+    return { ...job, status, currentCompleted: live?.currentCompleted ?? job.currentCompleted };
+  });
 }
