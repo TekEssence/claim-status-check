@@ -191,6 +191,19 @@ test("extracts consistent summary fields from one result snapshot", () => {
   assert.equal(result.insuranceType, "Preferred Provider Organization (PPO)");
   assert.equal(result.planType, "BLUECARD PPO");
 });
+test("reads Eligibility Begin Date separately from Current Plan Effective Date", () => {
+  const result = parseAvailitySnapshotBasics(`
+    Current Plan Effective Date
+    Oct 1, 2023 - Dec 31, 9999
+    Eligibility Begin Date
+    09/01/2025
+    Eligibility End Date
+    Dec 31, 9999
+  `);
+  assert.equal(result.eligibilityBeginDate, "09/01/2025");
+  assert.equal(result.effectiveDate, "Oct 1, 2023");
+  assert.equal(result.endDate, "Dec 31, 9999");
+});
 test("does not use an OOP progress percentage as professional coinsurance", () => {
   const result = parseAvailityBcbsBenefits(`
     Health Benefit Plan Coverage - 30

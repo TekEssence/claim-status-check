@@ -744,10 +744,16 @@ async function readStableResultText(scope: PortalScope, timeout = resultReadyTim
 }
 
 export function parseAvailitySnapshotBasics(text: string): SnapshotBasics {
-  const date = "([A-Za-z]{3,9}\\s+\\d{1,2},\\s*\\d{4})";
-  const planRange = text.match(new RegExp(`Current\\s*Plan\\s*Effective\\s*Date\\s*:?\\s*${date}\\s*-\\s*${date}`, "i"));
+  const date = "([A-Za-z]{3,9}\\s+\\d{1,2},\\s*\\d{4}|\\d{1,2}/\\d{1,2}/\\d{4})";
+  const separator = "\\s*(?:-|–|—|\\bto\\b)\\s*";
+  const planRange = text.match(new RegExp(`Current\\s*Plan\\s*Effective\\s*Date\\s*:?\\s*${date}${separator}${date}`, "i"));
+  const namedPlanRange = text.match(new RegExp(`(?:^|\\n)\\s*Plan\\s+Dates?\\s*:?\\s*${date}${separator}${date}`, "i"));
+  const eligibilityBegin = text.match(new RegExp(`Eligibility\\s*Begin\\s*Date\\s*:?\\s*${date}`, "i"));
   const eligibilityStart = text.match(new RegExp(`Eligibility\\s*Start\\s*Date\\s*:?\\s*${date}`, "i"));
   const eligibilityEnd = text.match(new RegExp(`Eligibility\\s*End\\s*Date\\s*:?\\s*${date}`, "i"));
+  const coverageSection = text.match(/Health\s*Benefit\s*Plan\s*Coverage\s*-?\s*30\b[\s\S]{0,900}/i)?.[0] || "";
+  const benefitStart = coverageSection.match(new RegExp(`Benefit\\s*Start\\s*Date\\s*:?\\s*${date}`, "i"));
+  const benefitEnd = coverageSection.match(new RegExp(`Benefit\\s*End\\s*Date\\s*:?\\s*${date}`, "i"));
   const coverage = text.match(/Member\s*Status\s*:?\s*(Active|Inactive)\b/i)?.[1]
     || text.match(/\b(Active|Inactive)\s+Coverage\b/i)?.[1]
     || "";
@@ -758,8 +764,8 @@ export function parseAvailitySnapshotBasics(text: string): SnapshotBasics {
   const planType = text.match(/^\s*Plan\s*\/\s*Product\s*:\s*(.+)$/im)?.[1]?.trim() || "";
   return {
     coverageStatus: coverage,
-    effectiveDate: planRange?.[1] || eligibilityStart?.[1] || "",
-    endDate: planRange?.[2] || eligibilityEnd?.[1] || "",
+    effectiveDate: eligibilityBegin?.[1] || eligibilityStart?.[1] || planRange?.[1] || namedPlanRange?.[1] || benefitStart?.[1] || "",
+    endDate: eligibilityEnd?.[1] || planRange?.[2] || namedPlanRange?.[2] || benefitEnd?.[1] || "",
     relationship,
     insuranceType,
     planType,
@@ -882,8 +888,8 @@ export async function runVanLangIpaAvailityEligibilityWorkflow({ page, inputFile
       const insuranceType = await readLabeledResultValue(portal, SELECTORS.results.insuranceTypeLabel, "Insurance Type") || snapshot.insuranceType;
       const planType = await readLabeledResultValue(portal, SELECTORS.results.planProductLabel, "Plan / Product") || snapshot.planType;
       const coverageStatus = locatedCoverageStatus || snapshot.coverageStatus.toLowerCase();
-      const effectiveDate = locatedDates.effectiveDate || snapshot.effectiveDate;
-      const endDate = locatedDates.endDate || snapshot.endDate;
+      const effectiveDate = snapshot.effectiveDate || locatedDates.effectiveDate;
+      const endDate = snapshot.endDate || locatedDates.endDate;
       const network = await readSelectedNetwork(portal);
       if (/\bhmo\b/i.test(insuranceType) && !otherInsurance) {
         otherInsurance = await readPrimaryCareProvider(portal);

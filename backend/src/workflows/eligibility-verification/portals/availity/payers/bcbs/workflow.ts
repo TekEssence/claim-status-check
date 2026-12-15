@@ -717,6 +717,7 @@ async function readPrimaryCareProvider(page: PortalScope): Promise<string> {
 }
 type SnapshotBasics = {
   coverageStatus: string;
+  eligibilityBeginDate: string;
   effectiveDate: string;
   endDate: string;
   relationship: string;
@@ -829,8 +830,9 @@ export function parseCoverageBenefitDates(text: string): { effectiveDate: string
 }
 
 export function parseAvailitySnapshotBasics(text: string): SnapshotBasics {
-  const date = "([A-Za-z]{3,9}\\s+\\d{1,2},\\s*\\d{4})";
+  const date = "([A-Za-z]{3,9}\\s+\\d{1,2},\\s*\\d{4}|\\d{1,2}/\\d{1,2}/\\d{4})";
   const planRange = text.match(new RegExp(`Current\\s*Plan\\s*Effective\\s*Date\\s*:?\\s*${date}\\s*-\\s*${date}`, "i"));
+  const eligibilityBegin = text.match(new RegExp(`Eligibility\\s*Begin\\s*Date\\s*:?\\s*${date}`, "i"));
   const eligibilityStart = text.match(new RegExp(`Eligibility\\s*Start\\s*Date\\s*:?\\s*${date}`, "i"));
   const eligibilityEnd = text.match(new RegExp(`Eligibility\\s*End\\s*Date\\s*:?\\s*${date}`, "i"));
   const coverage = text.match(/Member\s*Status\s*:?\s*(Active|Inactive)\b/i)?.[1]
@@ -843,6 +845,7 @@ export function parseAvailitySnapshotBasics(text: string): SnapshotBasics {
   const planType = text.match(/^\s*Plan\s*\/\s*Product\s*:\s*(.+)$/im)?.[1]?.trim() || "";
   return {
     coverageStatus: coverage,
+    eligibilityBeginDate: eligibilityBegin?.[1] || eligibilityStart?.[1] || "",
     effectiveDate: planRange?.[1] || eligibilityStart?.[1] || "",
     endDate: planRange?.[2] || eligibilityEnd?.[1] || "",
     relationship,
@@ -1039,7 +1042,7 @@ export async function runBcbsAvailityEligibilityWorkflow(
       const planType = await readLabeledResultValue(portal, SELECTORS.results.planProductLabel, "Plan / Product") || snapshot.planType;
       const status = locatedCoverageStatus || snapshot.coverageStatus.toLowerCase();
       const coverageStatus = status ? status[0].toUpperCase() + status.slice(1) : "";
-      const effectiveDate = payerOverrides.effectiveDate || locatedDates.effectiveDate || snapshot.effectiveDate || coverageBenefitDates.effectiveDate || wellcareFallbacks.eligibilityBeginDate || planBeginDate;
+      const effectiveDate = payerOverrides.effectiveDate || snapshot.eligibilityBeginDate || locatedDates.effectiveDate || snapshot.effectiveDate || coverageBenefitDates.effectiveDate || wellcareFallbacks.eligibilityBeginDate || planBeginDate;
       const endDate = payerOverrides.endDate || locatedDates.endDate || snapshot.endDate || coverageBenefitDates.endDate;
       if (options.apex) {
         const apexDates = readApexDates(resultText);

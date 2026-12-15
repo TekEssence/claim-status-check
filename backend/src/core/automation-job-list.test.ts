@@ -41,6 +41,41 @@ test('job list uses one summary query without loading logs or artifact payloads'
   }
 });
 
+test('development automation summaries report interrupted and finished jobs as terminal', async () => {
+  const env: Record<string, string | undefined> = process.env;
+  const previousUrl = process.env.DATABASE_URL;
+  const previousEnv = env.NODE_ENV;
+  process.env.DATABASE_URL = 'postgres://fixture:fixture@localhost/fixture';
+  env.NODE_ENV = 'development';
+  const pool = getPool();
+  const original = pool.query;
+  const active = createScrapeJob(undefined, 'eligibility-verification');
+  const completed = createScrapeJob(undefined, 'eligibility-verification');
+  const failed = createScrapeJob(undefined, 'eligibility-verification');
+  emitScrapeJobEvent(completed.id, { type: 'done' });
+  emitScrapeJobEvent(failed.id, { type: 'error' });
+  emitScrapeJobEvent(failed.id, { type: 'done' });
+  pool.query = (async () => ({
+    rows: [active.id, completed.id, failed.id, 'interrupted-run'].map((id) => [
+      id, 'eligibility-verification', 'noridian', null, 'running', 0, 1,
+      'input.xlsx', 'login.xlsx', '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z', null, 0,
+    ]),
+  })) as unknown as typeof pool.query;
+  try {
+    const summaries = await listAutomationJobSummariesForUser('owner-id');
+    assert.deepEqual(summaries.map((job) => job.status), ['running', 'completed', 'failed', 'failed']);
+  } finally {
+    clearTimeout(completed.cleanupTimer);
+    clearTimeout(failed.cleanupTimer);
+    pool.query = original;
+    await resetDbPool();
+    if (previousEnv === undefined) delete env.NODE_ENV;
+    else env.NODE_ENV = previousEnv;
+    if (previousUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previousUrl;
+  }
+});
+
 test('local job details work without the log table and still load artifacts', async () => {
   const previousUrl = process.env.DATABASE_URL;
   process.env.DATABASE_URL = 'postgres://fixture:fixture@localhost/fixture';

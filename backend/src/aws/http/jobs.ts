@@ -57,6 +57,8 @@ function toJobListArtifact(artifact: WorkflowListArtifact) {
 }
 
 function toJobListSummary(job: WorkflowJobSummarySource, artifacts: ReturnType<typeof toJobListArtifact>[]) {
+  const noridian = job.workflowId === "eligibility-verification" && job.portalId === "noridian";
+  const metadata = job.metadata as { formFields?: { projectId?: string } } | null;
   return {
     jobId: job.jobId,
     userId: job.userId,
@@ -64,6 +66,7 @@ function toJobListSummary(job: WorkflowJobSummarySource, artifacts: ReturnType<t
     clientExecutionId: job.clientExecutionId,
     workflowId: job.workflowId,
     portalId: job.portalId,
+    ...(noridian ? { projectId: metadata?.formFields?.projectId === "apex" ? "apex" : "medrevenue" } : {}),
     status: job.status,
     currentCompleted: job.currentCompleted,
     totalRows: job.totalRows,

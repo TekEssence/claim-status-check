@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseUhcEligibilityResultText, shouldRetryNoResult, UHC_OUTPUT_HEADERS } from "../payers/uhc-wellmed/workflow";
+import { isAllowedDetailsPlan, parseUhcEligibilityResultText, readUrlPayload, shouldRetryNoResult, UHC_OUTPUT_HEADERS } from "../payers/uhc-wellmed/workflow";
+
+test("accepts Commercial details only when the product is an allowed plan", () => {
+  assert.equal(isAllowedDetailsPlan("Commercial", "EPO"), true);
+  assert.equal(isAllowedDetailsPlan("Commercial", "PPO"), false);
+  assert.equal(isAllowedDetailsPlan("Commercial", ""), false);
+});
+
+test("reads member ID from UHC eligibility hash payload", () => {
+  const payload = Buffer.from(JSON.stringify({ memberId: "919988243", serviceStart: "2026-12-12" })).toString("base64");
+  assert.deepEqual(readUrlPayload(`https://secure.uhcprovider.com/#/eligibility/${payload}`), { memberId: "919988243" });
+  assert.deepEqual(readUrlPayload("https://secure.uhcprovider.com/#/eligibility/search-results?memberId=123"), { memberId: "123" });
+  assert.deepEqual(readUrlPayload("https://secure.uhcprovider.com/#/eligibility/search-results"), {});
+});
 
 test("extracts the requested UHC/Wellmed eligibility output fields", () => {
   const result = parseUhcEligibilityResultText(`
