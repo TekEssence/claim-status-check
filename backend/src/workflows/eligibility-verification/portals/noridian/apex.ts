@@ -367,7 +367,7 @@ async function chooseConfiguredValue(page: Page, label: RegExp) {
     const icons = page.locator("span.combo-icon");
     const icon = icons.nth(comboIndex);
     await input.scrollIntoViewIfNeeded();
-    await icon.click({ force: true });
+    await icon.click({ timeout: 15_000 });
 
     const visibleOption = page.locator([
       ".ui-autocomplete:visible .ui-menu-item",
@@ -375,17 +375,10 @@ async function chooseConfiguredValue(page: Page, label: RegExp) {
       "[role='listbox']:visible [role='option']",
       ".yui3-aclist:visible .yui3-aclist-item",
     ].join(", ")).filter({ hasNotText: /^\s*(?:select|choose)\s*$/i }).first();
-    if (await visibleOption.isVisible({ timeout: 5000 }).catch(() => false)) {
-      await visibleOption.click({ force: true });
-    } else {
-      // Keyboard selection also triggers the combobox's own change handler.
-      await input.focus();
-      await input.press("ArrowDown");
-      await input.press("Enter");
-    }
-
-    const selectedValue = await input.inputValue().catch(() => "");
-    if (!selectedValue.trim() || /please type or select/i.test(selectedValue)) {
+    await visibleOption.click({ timeout: 15_000 });
+    const selectedValue = await waitForNoridianText(page, () => input.inputValue({ timeout: 1000 }).catch(() => ""),
+      (value) => Boolean(value.trim()) && !/please type or select/i.test(value), 10);
+    if (!selectedValue) {
       throw new Error(`Noridian ${label.source} dropdown opened but no configured value was selected.`);
     }
     return;
@@ -408,18 +401,57 @@ async function chooseConfiguredValue(page: Page, label: RegExp) {
   const button = container.locator("button, [role='combobox'], .combo-icon").first();
   await button.click();
   const option = page.locator("[role='option']:visible, .ui-menu-item:visible, .yui3-aclist-item:visible").filter({ hasNotText: /select|choose/i }).first();
-  if (!await option.isVisible({ timeout: 5000 }).catch(() => false)) {
-    throw new Error(`No configured ${label.source} value is available in Noridian.`);
-  }
-  await option.click();
+  await option.click({ timeout: 15_000 });
+}
+
+const NORIDIAN_PROVIDER_INPUTS = 'input[placeholder*="Please Type or Select" i]:visible';
+const PROVIDER_PLACEHOLDER = /^(?:-+|0|-1|select\b.*|choose\b.*|please\b.*)$/i;
+
+async function readProviderSelection(page: Page): Promise<string[] | undefined> {
+  const fields = page.locator(NORIDIAN_PROVIDER_INPUTS);
+  if (await fields.count() < 3) return undefined;
+  return Promise.all([0, 1, 2].map(async (index) =>
+    (await fields.nth(index).inputValue({ timeout: 1000 }).catch(() => "")).trim()));
+}
+
+function isProviderValue(value: string): boolean {
+  return Boolean(value) && !PROVIDER_PLACEHOLDER.test(value);
+}
+
+function providerStateReader(page: Page): () => Promise<string> {
+  const labeled = page.getByLabel(/^(?:\*\s*)?(?:Medicare\s+)?Program\b/i).filter({ visible: true }).first();
+  const fallback = page.locator(
+    ':is(input, select):is([id*="program" i], [name*="program" i]):visible',
+  ).first();
+  const validation = page.getByText(
+    /\b(?:TIN(?:\s*(?:\/|or)\s*SSN)?|NPI|PTAN|(?:Medicare\s+)?Program)\s+is required\b|\b(?:a\s+)?Medicare Program must be selected\b/i,
+  ).filter({ visible: true }).first();
+  return async () => {
+    const program = await labeled.isVisible() ? labeled : fallback;
+    if (!await program.isVisible() || await validation.isVisible()) return "";
+    const selected = await readProviderSelection(page) ?? [];
+    selected.push((await program.inputValue({ timeout: 1000 }).catch(() => "")).trim());
+    return selected.every(isProviderValue) ? selected.join("\n") : "";
+  };
+}
+
+export async function waitForApexNoridianProviderReady(page: Page): Promise<void> {
+  // Require five full seconds of stable provider selections before submission.
+  const value = await waitForNoridianText(page, providerStateReader(page), Boolean, 60, 6);
+  if (!value) throw new Error("Noridian did not finish populating Program and validating the provider selection within 60 seconds. The eligibility lookup was not submitted.");
+}
+
+async function selectProviderDetails(page: Page) {
+  await chooseConfiguredValue(page, /TIN\s*\/\s*SSN|TIN|SSN/i);
+  await chooseConfiguredValue(page, /NPI/i);
+  await chooseConfiguredValue(page, /PTAN/i);
 }
 
 async function openLookup(page: Page) {
   await page.getByText("Eligibility or MBI Lookup", { exact: false }).first().click();
   await page.locator("#hicn").waitFor({ state: "visible", timeout: 60_000 });
-  await chooseConfiguredValue(page, /TIN\s*\/\s*SSN|TIN|SSN/i);
-  await chooseConfiguredValue(page, /NPI/i);
-  await chooseConfiguredValue(page, /PTAN/i);
+  await selectProviderDetails(page);
+  await waitForApexNoridianProviderReady(page);
 }
 
 export function formatApexNoridianDob(value: ExcelJS.CellValue): string {
@@ -481,10 +513,15 @@ async function submitNameOrder(page: Page, subscriberNumber: string, name: { fir
   const medicareNumber = page.locator("#hicn");
   const firstName = page.locator("#firstName");
   const lastName = page.locator("#lastName");
+  const providerSelection = await readProviderSelection(page);
+  if (providerSelection?.some((value) => !isProviderValue(value))) {
+    await selectProviderDetails(page);
+  }
   await medicareNumber.fill(subscriberNumber.trim());
   await firstName.fill(name.firstName);
   await lastName.fill(name.lastName);
   await fillNoridianDob(page, dateOfBirth);
+  await waitForApexNoridianProviderReady(page);
   const normalized = (value: string) => value.trim().normalize("NFC").toUpperCase();
   const retained = await Promise.all([medicareNumber.inputValue(), firstName.inputValue(), lastName.inputValue()]);
   const expected = [subscriberNumber, name.firstName, name.lastName];
@@ -492,7 +529,18 @@ async function submitNameOrder(page: Page, subscriberNumber: string, name: { fir
     throw new Error("Noridian changed the Medicare number or patient name before submission.");
   }
   if (await results.isVisible()) throw new Error("A previous Noridian result is still visible. Open a new inquiry before submitting.");
-  // An inline mismatch from an earlier submission can remain visible on the form.
+  // Dismiss the previous rejection so it cannot be mistaken for this attempt's response.
+  if (await mismatch.isVisible()) {
+    const close = mismatch.locator("xpath=ancestor-or-self::*[@role='alert' or contains(concat(' ',normalize-space(@class),' '),' alert ')][1]")
+      .locator('button[aria-label="Close" i], button[title="Close" i], button.close, button.btn-close, [data-dismiss="alert"], [data-bs-dismiss="alert"]')
+      .filter({ visible: true }).first();
+    if (await close.isVisible()) {
+      await close.click({ timeout: 2000 });
+      await mismatch.waitFor({ state: "hidden", timeout: 2000 }).catch((error: unknown) => {
+        if (!(error instanceof errors.TimeoutError)) throw error;
+      });
+    }
+  }
   const existingMismatch = await mismatch.isVisible();
   await page.locator("#btnSubmit").click();
   const response = existingMismatch ? results : results.or(mismatch).first();
@@ -500,7 +548,7 @@ async function submitNameOrder(page: Page, subscriberNumber: string, name: { fir
     await response.waitFor({ state: "visible", timeout: 60_000 });
   } catch (error) {
     if (!(error instanceof errors.TimeoutError)) throw error;
-    return await mismatch.isVisible() ? "mismatch" : "timeout";
+    return !existingMismatch && await mismatch.isVisible() ? "mismatch" : "timeout";
   }
   if (await results.isVisible() && (existingMismatch || !await mismatch.isVisible())) return "matched";
   return "mismatch";
@@ -510,22 +558,34 @@ export async function submitApexNoridianLookup(
   page: Page,
   patientName: string,
   subscriberNumber: string,
-  onRetry: () => Promise<void>,
+  onRetry: (strategy: "swapped" | "dob") => Promise<void>,
   dateOfBirth = "",
 ): Promise<void> {
   const [preferred, reversed] = apexNoridianNameOrders(patientName);
   const firstAttempt = await submitNameOrder(page, subscriberNumber, preferred, dateOfBirth);
   if (firstAttempt === "matched") return;
 
-  if (preferred.firstName !== reversed.firstName || preferred.lastName !== reversed.lastName) {
-    await onRetry();
+  const swapped = preferred.firstName !== reversed.firstName || preferred.lastName !== reversed.lastName;
+  let mismatch = firstAttempt === "mismatch";
+  if (swapped) {
+    await onRetry("swapped");
     if (!await page.locator("#hicn").isVisible()) await openLookup(page);
     const retry = await submitNameOrder(page, subscriberNumber, reversed, dateOfBirth);
     if (retry === "matched") return;
-    if (retry === "mismatch") throw new Error("Noridian reported a beneficiary mismatch after trying both patient-name orders.");
-    throw new Error("Noridian did not return eligibility results for either patient-name order.");
+    mismatch ||= retry === "mismatch";
   }
-  if (firstAttempt === "mismatch") throw new Error("Noridian reported a beneficiary mismatch for the submitted patient name.");
+  if (mismatch && dateOfBirth.trim()) {
+    await onRetry("dob");
+    // Noridian supports Medicare number, last name and DOB with First Name left blank.
+    for (const lastName of new Set([preferred.lastName, reversed.lastName])) {
+      if (!await page.locator("#hicn").isVisible()) await openLookup(page);
+      const retry = await submitNameOrder(page, subscriberNumber, { firstName: "", lastName }, dateOfBirth);
+      if (retry === "matched") return;
+      if (retry === "timeout") throw new Error("Noridian did not return an eligibility response for the last-name and date-of-birth retry.");
+    }
+    throw new Error("Noridian reported a beneficiary mismatch after the name and date-of-birth lookups.");
+  }
+  if (mismatch) throw new Error(`Noridian reported a beneficiary mismatch after trying ${swapped ? "both patient-name orders" : "the submitted patient name"}.`);
   throw new Error("Noridian did not return eligibility results for the patient name.");
 }
 
@@ -534,16 +594,19 @@ async function waitForNoridianText(
   read: () => Promise<string>,
   ready: (text: string) => boolean,
   seconds: number,
+  stableSamples = 2,
 ): Promise<string> {
   let previous = "";
   let text = "";
+  let stable = 0;
   for (let second = 0; second <= seconds; second += 1) {
     text = await read();
-    if (text && ready(text) && text === previous) return text;
+    stable = text && ready(text) ? (text === previous ? stable + 1 : 1) : 0;
+    if (stable >= stableSamples) return text;
     previous = text;
     if (second < seconds) await page.waitForTimeout(1000);
   }
-  return ready(text) ? text : "";
+  return stableSamples === 2 && ready(text) ? text : "";
 }
 
 async function panelText(
@@ -784,10 +847,12 @@ export function createApexNoridianEligibilityRunner(): AutomationRunner<ApexNori
             if (!patientName) throw new Error("Patient Name is missing.");
             if (!/^[A-Za-z0-9]{2,12}$/.test(medicareNumber)) throw new Error("Medicare number must contain 2 to 12 alphanumeric characters.");
             const dateOfBirth = dateOfBirthColumn ? formatApexNoridianDob(row.getCell(dateOfBirthColumn).value) : "";
-            await submitApexNoridianLookup(page, patientName, medicareNumber, () => context.log({
+            await submitApexNoridianLookup(page, patientName, medicareNumber, (strategy) => context.log({
               level: "info",
-              message: `Row ${rowNumber}: retrying the Noridian lookup with the first and last names swapped.`,
-              eventName: "eligibility_apex_noridian_name_order_retry",
+              message: strategy === "swapped"
+                ? `Row ${rowNumber}: retrying the Noridian lookup with the first and last names swapped.`
+                : `Row ${rowNumber}: retrying Noridian with the Medicare number, last name, and date of birth.`,
+              eventName: strategy === "swapped" ? "eligibility_apex_noridian_name_order_retry" : "eligibility_apex_noridian_dob_retry",
               rowIndex: rowNumber,
             }), dateOfBirth);
             const primaryPlan = Object.fromEntries(primaryPlanColumns.map(([key, column]) => {

@@ -4,9 +4,43 @@ import ExcelJS from "exceljs";
 import { errors, type Page } from "playwright-core";
 import { getEligibilityPortal, getEligibilityPortalsForProject } from "@/frontend/src/workflows/eligibility-verification/registry";
 import { getEligibilityRunner } from "../../registry";
-import { extractApexNoridianResult, formatApexNoridianDob, getApexNoridianInputRows, openApexNoridianPortalHome, readApexNoridianInquiry, submitApexNoridianLookup } from "./apex";
+import { extractApexNoridianResult, formatApexNoridianDob, getApexNoridianInputRows, openApexNoridianPortalHome, readApexNoridianInquiry, submitApexNoridianLookup, waitForApexNoridianProviderReady } from "./apex";
 import { readApexNoridianCredentials } from "./apex-credentials";
 import { APEX_NORIDIAN_OUTPUT_HEADERS, parseApexNoridianResult, readApexNoridianTransactionId } from "./apex-result";
+
+test("Apex Noridian waits for the automatically populated Program and cleared provider validation", async () => {
+  function fixture(clears: boolean) {
+    let elapsed = 0;
+    const program = {
+      filter() { return this; },
+      first() { return this; },
+      async isVisible() { return true; },
+      async inputValue() { return elapsed < 2 ? "Please select" : "MEDB"; },
+    };
+    const page = {
+      getByLabel: () => program,
+      locator(selector: string) { return selector.includes("Please Type or Select") ? { count: async () => 0 } : program; },
+      getByText(pattern: RegExp) {
+        assert.match("A Medicare Program must be selected", pattern);
+        return {
+          filter() { return this; },
+          first() { return this; },
+          async isVisible() { return !clears || elapsed === 2 || elapsed === 5; },
+        };
+      },
+      async waitForTimeout(ms: number) { assert.equal(ms, 1000); elapsed += 1; },
+    } as unknown as Page;
+    return { page, elapsed: () => elapsed };
+  }
+
+  const ready = fixture(true);
+  await waitForApexNoridianProviderReady(ready.page);
+  assert.equal(ready.elapsed(), 11);
+
+  const invalid = fixture(false);
+  await assert.rejects(waitForApexNoridianProviderReady(invalid.page), /did not finish populating Program and validating the provider selection/);
+  assert.equal(invalid.elapsed(), 60);
+});
 
 test("Apex Noridian retries the authenticated portal redirect after a network change", async () => {
   const networkChange = new Error("page.goto: net::ERR_NETWORK_CHANGED");
@@ -101,10 +135,15 @@ test("the Apex login workbook selects the Noridian row for Apex", async () => {
 });
 
 test("Apex Noridian submits first-name-first and swaps the names only after a failed lookup", async () => {
-  function mockLookup(responses: string[], dobType?: string, masked = false, clearNameOnDobBlur = false) {
+  function mockLookup(responses: string[], dobType?: string, masked = false, clearNameOnDobBlur = false, resetProviderOnMismatch = false) {
     const submissions: Record<string, string>[] = [];
     const fields: Record<string, string> = {};
     let response = "";
+    let elapsed = 0;
+    let lastNameEntry = 0;
+    const provider = ["tax-id", "npi", "ptan"];
+    let selectedProviderIndex = 0;
+    const restored: number[] = [];
 
     function locator(visible: () => boolean) {
       return {
@@ -119,14 +158,32 @@ test("Apex Noridian submits first-name-first and swaps the names only after a fa
             },
           };
         },
-        async waitFor() {
-          if (!visible()) throw new errors.TimeoutError("No lookup response");
+        async waitFor(options?: { state?: "visible" | "hidden" }) {
+          if (visible() === (options?.state === "hidden")) throw new errors.TimeoutError("No lookup response");
         },
       };
     }
     const page = {
-      getByText(pattern: RegExp) { return locator(() => pattern.test(response)); },
-      getByLabel() {
+      getByText(pattern: RegExp) {
+        const matches = () => pattern.test(response);
+        return {
+          ...locator(matches),
+          locator() {
+            return {
+              locator() {
+                return {
+                  ...locator(matches),
+                  async click() { response = ""; },
+                };
+              },
+            };
+          },
+        };
+      },
+      getByLabel(pattern: RegExp) {
+        if (pattern.test("Program")) {
+          return { ...locator(() => true), async inputValue() { return elapsed - lastNameEntry >= 3 ? "MEDB" : ""; } };
+        }
         return {
           ...locator(() => Boolean(dobType)),
           async getAttribute() { return dobType; },
@@ -139,20 +196,48 @@ test("Apex Noridian submits first-name-first and swaps the names only after a fa
           async inputValue() { return fields.dob; },
         };
       },
+      async waitForTimeout(ms: number) { assert.equal(ms, 1000); elapsed += 1; },
       locator(selector: string) {
+        if (resetProviderOnMismatch && selector.includes("Please Type or Select")) {
+          return {
+            async count() { return 3; },
+            nth(index: number) {
+              return { async inputValue() { return provider[index]; }, async scrollIntoViewIfNeeded() {} };
+            },
+          };
+        }
+        if (resetProviderOnMismatch && selector === "span.combo-icon") {
+          return { nth: (index: number) => ({ async click() { selectedProviderIndex = index; } }) };
+        }
+        if (resetProviderOnMismatch && selector.includes(".ui-autocomplete")) {
+          return {
+            filter() { return this; },
+            first() { return this; },
+            async click() {
+              provider[selectedProviderIndex] = ["tax-id", "npi", "ptan"][selectedProviderIndex];
+              restored.push(selectedProviderIndex);
+            },
+          };
+        }
         return {
           ...locator(() => selector === "#hicn" || response === "Eligibility result"),
-          async fill(value: string) { fields[selector] = value; },
+          async count() { return 0; },
+          async fill(value: string) {
+            fields[selector] = value;
+            if (selector === "#lastName") lastNameEntry = elapsed;
+          },
           async inputValue() { return fields[selector]; },
           async click() {
             assert.equal(selector, "#btnSubmit");
+            assert.ok(elapsed - lastNameEntry >= 8, "Wait for Program to populate and remain stable before submitting");
             submissions.push({ ...fields });
             response = responses[submissions.length - 1] ?? "";
+            if (resetProviderOnMismatch && response !== "Eligibility result") provider.fill("");
           },
         };
       },
     } as unknown as Page;
-    return { page, submissions };
+    return { page, submissions, restored };
   }
 
   const preferred = { "#hicn": "1XX2XX3XX44", "#firstName": "casey", "#lastName": "morgan" };
@@ -164,6 +249,11 @@ test("Apex Noridian submits first-name-first and swaps the names only after a fa
   const retried = mockLookup(["Error: The beneficiary first name or last name entered does not match our records.", "Eligibility result"], "text");
   await submitApexNoridianLookup(retried.page, "  casey , morgan , r  ", `  ${preferred["#hicn"]}  `, async () => {}, "03/23/1984");
   assert.deepEqual(retried.submissions, [{ ...preferred, dob: "03/23/1984" }, { ...reversed, dob: "03/23/1984" }]);
+
+  const providerReset = mockLookup(["Beneficiary not found", "Eligibility result"], "text", false, false, true);
+  await submitApexNoridianLookup(providerReset.page, "casey,morgan", preferred["#hicn"], async () => {}, "03/23/1984");
+  assert.deepEqual(providerReset.restored, [0, 1, 2]);
+  assert.equal(providerReset.submissions.length, 2);
 
   const nativeDate = mockLookup(["Eligibility result"], "date");
   await submitApexNoridianLookup(nativeDate.page, "casey,morgan, R.", preferred["#hicn"], async () => {}, "03/23/1984");
@@ -190,6 +280,23 @@ test("Apex Noridian submits first-name-first and swaps the names only after a fa
     /beneficiary mismatch after trying both patient-name orders/,
   );
   assert.deepEqual(rejected.submissions, [preferred, reversed]);
+
+  const dobRetry = mockLookup(["Beneficiary not found", "Beneficiary not found", "Beneficiary not found", "Eligibility result"], "text");
+  const strategies: string[] = [];
+  await submitApexNoridianLookup(dobRetry.page, "casey,morgan", preferred["#hicn"],
+    async (strategy) => { strategies.push(strategy); }, "03/23/1984");
+  assert.deepEqual(strategies, ["swapped", "dob"]);
+  assert.deepEqual(dobRetry.submissions, [
+    { ...preferred, dob: "03/23/1984" },
+    { ...reversed, dob: "03/23/1984" },
+    { ...preferred, "#firstName": "", dob: "03/23/1984" },
+    { ...reversed, "#firstName": "", dob: "03/23/1984" },
+  ]);
+
+  const timeouts = mockLookup(["", ""], "text");
+  await assert.rejects(submitApexNoridianLookup(timeouts.page, "casey,morgan", preferred["#hicn"], async () => {}, "03/23/1984"),
+    /did not return eligibility results/);
+  assert.equal(timeouts.submissions.length, 2);
 });
 
 test("Apex Noridian normalizes worksheet birth dates without echoing invalid input", () => {
