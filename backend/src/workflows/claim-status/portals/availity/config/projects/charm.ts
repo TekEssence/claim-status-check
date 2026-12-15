@@ -36,7 +36,7 @@ export const charmAvailityConfig: AvailityProjectConfig = {
     matchStatusField: "Patient Identity Match",
     mismatchStatus: "Patient name not matched; Patient ID matched",
   },
-  requiredFields: [...DEFAULT_AVAILITY_REQUIRED_FIELDS, "Portal Payer Name", "Portal State", "Group"],
+  requiredFields: [...DEFAULT_AVAILITY_REQUIRED_FIELDS.filter(f => f !== "Charges"), "Portal Payer Name", "Portal State", "Group"],
   selections: {
     organization: {
       sourceField: "Group",
@@ -60,6 +60,7 @@ export const charmAvailityConfig: AvailityProjectConfig = {
         Ren: "The Ren clinic",
         Healthymind: "The Healthy Mind center",
         "Total body": "Open Mind Health",
+        Azalea: "Azalea",
       },
       skipValues: ["Sharon"],
       required: true,
@@ -364,6 +365,22 @@ export const charmAvailityConfig: AvailityProjectConfig = {
         providerMode: "individualNpiFirst",
       },
     },
+    {
+      when: {
+        practice: "Azalea",
+        state: "Virginia",
+        payer: "ANTHEM-VA",
+      },
+      use: {
+        organization: "Azalea",
+        providerMode: "groupNameFirst",
+        providerOrder: ["POTOMAC HEALTHCARE SOLUTIONS, LLC - 1477934727 - 275080822"],
+        tabPriority: DEFAULT_TAB_PRIORITY,
+        matching: {
+          patientIdFallback: false,
+        },
+      },
+    },
   ],
   tabPriority: DEFAULT_TAB_PRIORITY,
   provider: {
@@ -384,6 +401,13 @@ export const charmAvailityConfig: AvailityProjectConfig = {
     patientIdFallback: true,
     reportCombinedMemberPatientMismatch: false,
     allowFuzzyProviderSelection: true,
+  },
+  payerMatchingOverrides: {
+    "ANTHEM-VA": {
+      requirePatientName: true,
+      patientIdFallback: false,
+      matchBilledAmount: "whenPresent",
+    },
   },
   preprocessingStrategy: "groupCharmByStatePracticePayer",
   outputStrategy: "default",

@@ -20,7 +20,7 @@ const { normalizeMoney, normalizeDateText, waitForSearchResultsToSettle } = requ
 const { extractInProcess, returnToResults, waitForClaimDetailPage } = require("../pages/claim-detail.page");
 const { renderClaimSummary, renderFailedSummary } = require("../services/summary-renderer");
 const { buildMatchDetails } = require("../services/match-details");
-const { extractBracketedPatientId } = require("../services/patient-identity");
+const { extractBracketedPatientId, patientNamesMatch } = require("../services/patient-identity");
 
 function selectLatestFinalizedMatchedRows(matchedRows, sourceTab, matchLabel) {
   if (matchedRows.length <= 1) {
@@ -100,7 +100,8 @@ function createServiceDateDetailExtractor(definition) {
 function getServiceDateMatchInputs(rowData, matchingPolicy) {
   const inputDate = normalizeDateText(rowData["Service Date"]);
   const inputCharge = normalizeMoney(rowData.Charges);
-  const shouldMatchBilledAmount = matchingPolicy.matchBilledAmount !== false;
+  const shouldMatchBilledAmount = matchingPolicy.matchBilledAmount !== false
+    && (matchingPolicy.matchBilledAmount !== "whenPresent" || Boolean(String(rowData.Charges ?? "").trim()));
   const inputMemberId = hasUsableValue(rowData["Subscriber No"]) ? normalizeMemberId(rowData["Subscriber No"]) : "";
   const inputPatientName = hasUsableValue(rowData["Patient Name"]) ? normalizePatientName(rowData["Patient Name"]) : "";
   const inputPatientId = normalizeMemberId(rowData["Patient ID"]) || extractBracketedPatientId(rowData["Patient Name"]);
@@ -188,20 +189,25 @@ function findServiceDateMatches(resultRows, inputs, matchingPolicy, payerLabel, 
 function buildMismatchReason(rowData, resultSummary, resultRows, provider, sourceTab, inputs, matchingPolicy, matchLabel) {
   const returnedCount = resultSummary.total ?? (resultRows.length || "unknown");
   const dateMatchedRows = resultRows.filter((result) => result.serviceDate === inputs.inputDate);
-  const billedMatchedRows = inputs.shouldMatchBilledAmount
-    ? dateMatchedRows.filter((result) => normalizeMoney(result.billedAmount) === inputs.inputCharge)
+  const nameMatchedRows = matchingPolicy.requirePatientName
+    ? dateMatchedRows.filter((result) => patientNamesMatch(rowData["Patient Name"], result.patientName))
     : dateMatchedRows;
+  const billedMatchedRows = inputs.shouldMatchBilledAmount
+    ? nameMatchedRows.filter((result) => normalizeMoney(result.billedAmount) === inputs.inputCharge)
+    : nameMatchedRows;
   const mismatchDetail = !dateMatchedRows.length
     ? `Service Date mismatch for input ${rowData["Service Date"] || "blank"}.`
-    : inputs.shouldMatchBilledAmount && !billedMatchedRows.length
-      ? `Billed Amount mismatch for input Charges ${rowData.Charges || "blank"}.`
-      : matchingPolicy.reportCombinedMemberPatientMismatch && inputs.inputMemberId && inputs.inputPatientName
-        ? `Member ID and Patient Name mismatch for input Member ID ${rowData["Subscriber No"] || "blank"} and Patient Name ${rowData["Patient Name"] || "blank"}.`
-        : matchLabel.includes("Member ID")
-          ? `Member ID mismatch for input ${rowData["Subscriber No"] || "blank"}.`
-          : matchLabel.includes("Patient Name")
-            ? `Patient Name mismatch for input ${rowData["Patient Name"] || "blank"}.`
-            : `No matching ${sourceTab} row found.`;
+    : !nameMatchedRows.length
+      ? "Patient Name mismatch. No claim details extracted."
+      : inputs.shouldMatchBilledAmount && !billedMatchedRows.length
+        ? `Billed Amount mismatch for input Charges ${rowData.Charges || "blank"}.`
+        : matchingPolicy.reportCombinedMemberPatientMismatch && inputs.inputMemberId && inputs.inputPatientName
+          ? `Member ID and Patient Name mismatch for input Member ID ${rowData["Subscriber No"] || "blank"} and Patient Name ${rowData["Patient Name"] || "blank"}.`
+          : matchLabel.includes("Member ID")
+            ? `Member ID mismatch for input ${rowData["Subscriber No"] || "blank"}.`
+            : matchLabel.includes("Patient Name")
+              ? `Patient Name mismatch for input ${rowData["Patient Name"] || "blank"}.`
+              : `No matching ${sourceTab} row found.`;
 
   return [
     `Portal returned ${returnedCount} rows in ${sourceTab} for provider ${provider}. ${mismatchDetail}`,
@@ -222,10 +228,14 @@ async function processServiceDateResults(page, row, provider, resultSummary, opt
     );
   });
 
-  const { matchedRows, matchLabel } = findServiceDateMatches(resultRows, inputs, matchingPolicy, payerLabel, {
+  const eligibleRows = matchingPolicy.requirePatientName
+    ? resultRows.filter((result) => patientNamesMatch(row.data["Patient Name"], result.patientName))
+    : resultRows;
+  const { matchedRows, matchLabel: criteria } = findServiceDateMatches(eligibleRows, inputs, matchingPolicy, payerLabel, {
     fuzzyPatientNameMatches: options.fuzzyPatientNameMatches,
     inputPatientNameRaw: row.data["Patient Name"],
   });
+  const matchLabel = matchingPolicy.requirePatientName ? `${criteria} + Patient Name` : criteria;
   logger.info(`Matched ${matchedRows.length} ${payerLabel} Service Dates result row(s) by ${matchLabel}`);
   const matchDetails = buildMatchDetails({
     sourceTab,
@@ -238,6 +248,7 @@ async function processServiceDateResults(page, row, provider, resultSummary, opt
 
   if (matchedRows.length === 0) {
     const mismatchReason = buildMismatchReason(row.data, resultSummary, resultRows, provider, sourceTab, inputs, matchingPolicy, matchLabel);
+    logger.warn(mismatchReason);
     return {
       status: "failed",
       summaries: [renderFailedSummary(mismatchReason)],

@@ -203,9 +203,9 @@ export function getRequiredFieldsForProject(projectId: string): string[] {
 
 export function getMatchingPolicy(projectId: string, portalPayerName: string): AvailityMatchingPolicy {
   const config = getAvailityProjectConfig(projectId);
-  const normalizedPayer = String(portalPayerName || "").toUpperCase();
+  const normalizedPayer = normalizeLookup(portalPayerName);
   const override = Object.entries(config.payerMatchingOverrides || {})
-    .find(([payerPattern]) => normalizedPayer.includes(payerPattern.toUpperCase()))?.[1];
+    .find(([payerPattern]) => normalizedPayer.includes(normalizeLookup(payerPattern)))?.[1];
   return { ...config.matching, ...override };
 }
 

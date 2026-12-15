@@ -70,7 +70,8 @@ export type AvailitySelectionRule = {
 };
 
 export type AvailityMatchingPolicy = {
-  matchBilledAmount: boolean;
+  matchBilledAmount: boolean | "whenPresent";
+  requirePatientName?: boolean;
   memberIdMode: "required" | "whenPresent" | "disabled";
   patientNameFallback: boolean;
   patientNameWithoutInitialFallback: boolean;
