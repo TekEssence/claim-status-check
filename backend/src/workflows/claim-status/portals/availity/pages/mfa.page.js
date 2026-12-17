@@ -5,7 +5,8 @@ const { generateTotp } = require("../utils/totp");
 const { humanDelay, wait, withRetry } = require("../utils/browser");
 
 const SELECTORS = {
-  methodOption: "input[name='choice'][value='Authenticate me using my Authenticator app']",
+  methodOptionAuthenticator: "input[name='choice'][value='Authenticate me using my Authenticator app']",
+  methodOptionText: "input[name='choice'][value='Text me at (***) ***-0273']",
   methodContinueButton: "button:has-text('Continue')",
   codeInput: "input#code[name='code']",
   submitButton: "button:has-text('Continue')",
@@ -14,21 +15,41 @@ const SELECTORS = {
 
 async function dismissPasswordExpiryReminderIfPresent(page, timeoutMs = 8000) {
   const deferButton = page.getByRole("button", { name: /^I['’]ll change my password next time$/i }).first();
-  const methodOption = page.locator(SELECTORS.methodOption).first();
   const codeInput = page.locator(SELECTORS.codeInput).first();
+  const methodOptionAuthenticator = page.locator(SELECTORS.methodOptionAuthenticator).first();
+  const methodOptionText = page.locator(SELECTORS.methodOptionText).first();
   const deadline = Date.now() + timeoutMs;
 
   do {
-    if (await deferButton.isVisible().catch(() => false)) {
-      await deferButton.click();
-      await deferButton.waitFor({ state: "hidden", timeout: 5000 });
-      logger.info("Dismissed Availity password expiry reminder.");
+    // Check for password expiry reminder first
+    const deferVisible = await deferButton.isVisible().catch(() => false);
+    if (deferVisible) {
+      try {
+        await deferButton.click();
+        await deferButton.waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
+        logger.info("Dismissed Availity password expiry reminder.");
+      } catch (e) {
+        logger.warn("Failed to dismiss password expiry reminder: " + e.message);
+      }
       return true;
     }
-    if (await codeInput.isVisible().catch(() => false) || await methodOption.isVisible().catch(() => false)) {
+
+    // Check what screen we're on - code input or method options
+    const codeVisible = await codeInput.isVisible().catch(() => false);
+    const authenticatorVisible = await methodOptionAuthenticator.isVisible().catch(() => false);
+    const textVisible = await methodOptionText.isVisible().catch(() => false);
+
+    // If any of these are visible, we're past the reminder screen
+    if (codeVisible || authenticatorVisible || textVisible) {
       return false;
     }
-    if (Date.now() >= deadline) break;
+
+    // Timeout check
+    if (Date.now() >= deadline) {
+      logger.info("Timeout reached in dismissPasswordExpiryReminderIfPresent");
+      break;
+    }
+
     await wait(250);
   } while (true);
 
@@ -73,13 +94,32 @@ async function handleMfa(page, totpSecret, maxAttempts, totpTimeOffsetSeconds = 
   const directCodePage = await isVisibleQuick(page, SELECTORS.codeInput, 4000);
 
   if (!directCodePage) {
-    const methodPage = await isVisibleQuick(page, SELECTORS.methodOption, 4000);
+    const methodPage = await isVisibleQuick(page, SELECTORS.methodOptionAuthenticator, 4000);
     if (!methodPage) {
-      throw new Error("MFA screen not found. Expected authenticator method or code page.");
+      // Try text message option
+      const methodPageText = await isVisibleQuick(page, SELECTORS.methodOptionText, 4000);
+      if (!methodPageText) {
+        throw new Error("MFA screen not found. Expected authenticator method, text message, or code page.");
+      }
+
+      logger.info("MFA method selection page detected - selecting text message option");
+      await page.click(SELECTORS.methodOptionText);
+      logger.success("Selected text message MFA option");
+
+      await humanDelay(500, 1200);
+      await withRetry(
+        "Submitting MFA method selection",
+        async () => {
+          await page.click(SELECTORS.methodContinueButton);
+        },
+        { retries: 2, retryDelayMs: 1200 }
+      );
+
+      await verifyCodePage(page);
     }
 
     logger.info("MFA method selection page detected");
-    await page.click(SELECTORS.methodOption);
+    await page.click(SELECTORS.methodOptionAuthenticator);
     logger.success("Selected authenticator app MFA option");
 
     await humanDelay(500, 1200);
@@ -118,10 +158,41 @@ async function handleMfa(page, totpSecret, maxAttempts, totpTimeOffsetSeconds = 
     previousOtp = otpCode;
 
     logger.success(`MFA code generated (attempt ${attempt}/${maxAttempts}, offset=${totpTimeOffsetSeconds}s, valid_for_about=${secondsRemaining}s)`);
+    // Debug: check page state
+    const pageUrl = page.url();
+    const title = page.title();
+    logger.info(`Page state - URL: ${pageUrl}, Title: "${title}"`);
+    
     const codeInput = page.locator(SELECTORS.codeInput);
+    // Debug: check if codeInput selector matches anything
+    const count = await codeInput.count();
+    logger.info(`Code input selector count: ${count}`);
+    // Wait for code input to be visible
+    const codeVisible = await codeInput.waitFor({ state: "visible", timeout: 15000 }).catch(() => {
+      logger.error("Code input not visible after 15 seconds");
+      return false;
+    });
+    logger.info(`Code input became visible: ${codeVisible}`);
+    // Wait a moment for the field to be fully interactable
+    await humanDelay(1000, 2000);
+    // Check if code input is enabled and focusable
+    const isVisible = await codeInput.isVisible().catch(() => false);
+    const enabled = await codeInput.evaluate((el) => !el.disabled).catch(() => false);
+    logger.info(`Code input state - isVisible: ${isVisible}, enabled: ${enabled}`);
+    // Additional debug: check if code input has any value
+    const hasValue = await codeInput.evaluate((el) => el.value).catch(() => "");
+    logger.info(`Code input value: "${hasValue}"`);
+    if (!isVisible || !enabled) {
+      logger.warn("Code input not ready, attempting click...");
+      await codeInput.click().catch(() => {
+        logger.error("Failed to click code input");
+      });
+    }
+    // Clear any existing content
     await codeInput.click();
     await codeInput.press(process.platform === "darwin" ? "Meta+A" : "Control+A").catch(() => {});
     await codeInput.press("Backspace").catch(() => {});
+    // Enter the OTP code character by character with small delay
     await codeInput.pressSequentially(otpCode, { delay: 80 });
     await humanDelay(500, 1200);
 
@@ -154,13 +225,33 @@ async function openMfaCodePage(page) {
     return;
   }
 
-  const methodPage = await isVisibleQuick(page, SELECTORS.methodOption, 4000);
+  const methodPage = await isVisibleQuick(page, SELECTORS.methodOptionAuthenticator, 4000);
   if (!methodPage) {
-    throw new Error("MFA screen not found. Expected authenticator method or code page.");
+    // Try text message option
+    const methodPageText = await isVisibleQuick(page, SELECTORS.methodOptionText, 4000);
+    if (!methodPageText) {
+      throw new Error("MFA screen not found. Expected authenticator method, text message, or code page.");
+    }
+
+    logger.info("MFA method selection page detected - selecting text message option");
+    await page.click(SELECTORS.methodOptionText);
+    logger.success("Selected text message MFA option");
+
+    await humanDelay(500, 1200);
+    await withRetry(
+      "Submitting MFA method selection",
+      async () => {
+        await page.click(SELECTORS.methodContinueButton);
+      },
+      { retries: 2, retryDelayMs: 1200 }
+    );
+
+    await verifyCodePage(page);
+    return;
   }
 
   logger.info("MFA method selection page detected");
-  await page.click(SELECTORS.methodOption);
+  await page.click(SELECTORS.methodOptionAuthenticator);
   logger.success("Selected authenticator app MFA option");
 
   await humanDelay(500, 1200);

@@ -81,9 +81,10 @@ export function useAvailityController(p: {
   }
 
   async function submitOtp() {
-    if (!jobId || !otpRequest || !otpValue.trim()) return;
+    const targetJobId = jobId || p.activeJobId;
+    if (!targetJobId || !otpRequest || !otpValue.trim()) return;
     try {
-      await submitScrapeJobInput({ jobId, inputName: otpRequest.inputName, value: otpValue.trim() });
+      await submitScrapeJobInput({ jobId: targetJobId, inputName: otpRequest.inputName, value: otpValue.trim() });
       setOtpRequest(null);
       setOtpValue("");
       p.setStatus("Availity verification code submitted.");

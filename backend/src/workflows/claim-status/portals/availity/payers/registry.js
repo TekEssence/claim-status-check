@@ -1,6 +1,6 @@
 "use strict";
 
-const aetnaWorkflow = require("./aetna/registry");
+const AETNAWorkflow = require("./AETNA/registry");
 const anthemCaWorkflow = require("./anthem-ca/registry");
 const blueCrossBlueShieldWorkflow = require("./blue-cross-blue-shield/registry");
 const carelonBehavioralHealthWorkflow = require("./carelon-behavioral-health/registry");
@@ -19,9 +19,21 @@ function normalize(value) {
   return String(value || "").replace(/\s+/g, " ").trim().toUpperCase();
 }
 
+function mapPayerName(value) {
+  const normalized = normalize(value);
+  // Map input variations to full AETNA payer name in dropdown
+  if (normalized.includes("AETNA") && !normalized.includes("COMMERCIAL")) {
+    return "AETNA (COMMERCIAL & MEDICARE)";
+  }
+  if (normalized.includes("ATENA") && !normalized.includes("COMMERCIAL")) {
+    return "AETNA (COMMERCIAL & MEDICARE)";
+  }
+  return normalized;
+}
+
 function getWorkflowForPayer({ inputPayerName, mappedPortalPayerName }) {
   const mapped = normalize(mappedPortalPayerName);
-  const input = normalize(inputPayerName);
+  const input = mapPayerName(inputPayerName);
 
   if (
     mapped.includes("ANTHEM - CT") ||
@@ -38,8 +50,11 @@ function getWorkflowForPayer({ inputPayerName, mappedPortalPayerName }) {
     return blueCrossBlueShieldWorkflow;
   }
 
-  if (mapped.includes("AETNA") || input.includes("AETNA")) {
-    return aetnaWorkflow;
+  // Check using toUpperCase() for case-insensitive matching
+  const inputUpper = input.toUpperCase();
+  const mappedUpper = mapped.toUpperCase();
+  if (mappedUpper.includes("AETNA") || inputUpper.includes("AETNA") || mappedUpper.includes("ATENA") || inputUpper.includes("ATENA")) {
+    return AETNAWorkflow;
   }
 
   if (mapped.includes("CARELON") || input.includes("CARELON") || mapped.includes("BHOMD") || input.includes("BHOMD")) {
