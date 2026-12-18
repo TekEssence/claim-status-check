@@ -209,12 +209,13 @@ async function processParsedSearchResults(page, row, provider, resultSummary, so
     `Matching ${sourceTab} returned rows against input: service_date="${row.data["Service Date"]}", charges="${row.data.Charges}"`
   );
   const inputDate = normalizeDateText(row.data["Service Date"]);
+  const inputDob = normalizeDateText(row.data["Patient DOB"]);
   const inputCharge = normalizeMoney(row.data.Charges);
   const matchingPolicy = options.matchingPolicy || {};
   const shouldMatchBilledAmount = matchingPolicy.matchBilledAmount !== false
     && (matchingPolicy.matchBilledAmount !== "whenPresent" || Boolean(String(row.data.Charges ?? "").trim()));
   const requirePatientIdentity = Boolean(matchingPolicy.patientIdFallback);
-  const matchLabel = `Service Date${shouldMatchBilledAmount ? " + Charges" : ""}${matchingPolicy.requirePatientName ? " + Patient Name" : requirePatientIdentity ? " + Patient ID/Patient Name" : ""}`;
+  const matchLabel = `Service Date${shouldMatchBilledAmount ? " + Charges" : ""}${matchingPolicy.requirePatientName ? " + Patient Name" : requirePatientIdentity ? " + Patient ID/Patient Name" : ""}${matchingPolicy.requirePatientDob ? " + DOB" : ""}`;
 
   resultRows.forEach((result) => {
     logger.info(
@@ -222,15 +223,23 @@ async function processParsedSearchResults(page, row, provider, resultSummary, so
     );
   });
 
-  const dateMatchedRows = resultRows.filter((result) => result.serviceDate === inputDate);
+  const dateMatchedRows = resultRows.filter((result) =>
+    (!matchingPolicy.requirePatientDob || Boolean(inputDate)) && result.serviceDate === inputDate);
   const nameMatchedRows = matchingPolicy.requirePatientName
     ? dateMatchedRows.filter((result) => patientNamesMatch(row.data["Patient Name"], result.patientName))
     : dateMatchedRows;
-  const baseMatchedRows = nameMatchedRows.filter((result) =>
+  const dobMatchedRows = matchingPolicy.requirePatientDob
+    ? nameMatchedRows.filter((result) => inputDob && result.patientDob === inputDob)
+    : nameMatchedRows;
+  const baseMatchedRows = dobMatchedRows.filter((result) =>
     !shouldMatchBilledAmount || normalizeMoney(result.billedAmount) === inputCharge);
   const identityFailures = [];
   const identityCheckedRows = baseMatchedRows.map((result) => {
-    if (!requirePatientIdentity) return result;
+    if (!requirePatientIdentity) {
+      return matchingPolicy.requirePatientDob
+        ? { ...result, patientIdentityMatchStatus: "Patient name and DOB matched" }
+        : result;
+    }
     const identity = evaluatePatientIdentity(result, row.data);
     if (!identity.matched) {
       identityFailures.push(`claim ${result.claimNumber || "blank"}: ${identity.reason}`);
@@ -251,6 +260,7 @@ async function processParsedSearchResults(page, row, provider, resultSummary, so
     resultRows,
     matchedRows,
     matchLabel,
+    requirePatientDob: matchingPolicy.requirePatientDob,
   });
   matchedRows.slice(0, 5).forEach((matchedRow, index) => {
     logger.info(
@@ -261,11 +271,19 @@ async function processParsedSearchResults(page, row, provider, resultSummary, so
   if (matchedRows.length === 0) {
     const returnedRowsSummary = buildReturnedRowsSummary(resultRows);
     const returnedCount = resultSummary.total ?? (resultRows.length || "unknown");
+    let dateOrChargeMismatch = "Service Date did not match any returned row.";
+    if (matchingPolicy.requirePatientDob && nameMatchedRows.length && !dobMatchedRows.length) {
+      dateOrChargeMismatch = "Patient DOB was missing or did not match.";
+    } else if (dateMatchedRows.length) {
+      dateOrChargeMismatch = "Charges did not match the billed amount on any row with a matching Service Date.";
+    } else if (options.projectId === "charm" && resultRows.length && resultRows.every((result) => !result.serviceDate)) {
+      dateOrChargeMismatch = "No Service Date could be read from the returned result rows.";
+    }
     const primaryMismatch = dateMatchedRows.length && !nameMatchedRows.length
       ? "Patient Name mismatch. No claim details extracted."
       : baseMatchedRows.length
         ? `${baseMatchedRows.length} row(s) matched mandatory ${matchLabel}, but failed Patient ID/Patient Name comparison.`
-        : `Portal returned ${returnedCount} rows in ${sourceTab} for provider ${provider}, but none matched mandatory ${matchLabel}.`;
+        : `Portal returned ${returnedCount} rows in ${sourceTab} for provider ${provider}, but none matched mandatory ${matchLabel}. ${dateOrChargeMismatch}`;
     logger.warn(`${sourceTab}: ${primaryMismatch}`);
     const mismatchReason = [
       `${primaryMismatch} ${returnedRowsSummary}`,
@@ -422,7 +440,7 @@ async function runHipaaProviderSearch(page, row, providerOrder = PROVIDERS, opti
       `HIPAA provider ${provider} search result summary: heading="${resultSummary.headingText || "not found"}", total=${resultSummary.total ?? "unknown"}, rows=${resultSummary.resultRowCount ?? "unknown"}, no_results_message=${resultSummary.noResultsMessageVisible}, alert="${resultSummary.portalAlertMessage || ""}"`
     );
 
-    const resultRows = await getResultRows(page);
+    const resultRows = await getResultRows(page, options.projectId, options.matchingPolicy?.requirePatientDob);
 
     if (resultSummary.hasPortalAlert && resultRows.length === 0) {
       logger.warn(`HIPAA provider ${provider} returned portal alert without claim rows: ${resultSummary.portalAlertMessage}`);

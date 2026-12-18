@@ -403,6 +403,12 @@ export const charmAvailityConfig: AvailityProjectConfig = {
     allowFuzzyProviderSelection: true,
   },
   payerMatchingOverrides: {
+    "SENTARA HEALTH PLANS": {
+      requirePatientName: true,
+      requirePatientDob: true,
+      patientIdFallback: false,
+      matchBilledAmount: false,
+    },
     "ANTHEM-VA": {
       requirePatientName: true,
       patientIdFallback: false,
