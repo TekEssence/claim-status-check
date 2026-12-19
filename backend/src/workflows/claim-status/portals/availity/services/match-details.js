@@ -1,5 +1,7 @@
 "use strict";
 
+const { patientNamesMatch } = require("./patient-identity");
+
 function asText(value) {
   return String(value || "").replace(/\s+/g, " ").trim();
 }
@@ -30,7 +32,8 @@ function countMatches(resultRows, predicate) {
 
 function statusLine(label, compared, matched, inputValue) {
   if (!compared) return `${label}: not compared`;
-  return `${label}: ${matched > 0 ? "matched" : "not matched"} (${matched}/${compared}; input=${asText(inputValue) || "blank"})`;
+  const inputSummary = inputValue === undefined ? "" : `; input=${asText(inputValue) || "blank"}`;
+  return `${label}: ${matched > 0 ? "matched" : "not matched"} (${matched}/${compared}${inputSummary})`;
 }
 
 function buildReturnedRowsSummary(resultRows) {
@@ -46,17 +49,32 @@ function buildMatchDetails(options) {
   const resultRows = Array.isArray(options.resultRows) ? options.resultRows : [];
   const matchedRows = Array.isArray(options.matchedRows) ? options.matchedRows : [];
   const inputDate = normalizeDate(rowData["Service Date"]);
-  const inputCharge = normalizeMoney(rowData.Charges);
-  const inputMemberId = normalizeIdentifier(rowData["Subscriber No"]);
-  const inputPatientId = normalizeIdentifier(rowData["Patient ID"]);
   const inputPatientName = normalizePatientName(rowData["Patient Name"]);
   const compared = resultRows.length;
 
   const dateMatches = inputDate ? countMatches(resultRows, (result) => normalizeDate(result.serviceDate) === inputDate) : 0;
-  const chargeMatches = inputCharge ? countMatches(resultRows, (result) => normalizeMoney(result.billedAmount) === inputCharge) : 0;
-  const memberMatches = inputMemberId ? countMatches(resultRows, (result) => normalizeIdentifier(result.memberId) === inputMemberId) : 0;
-  const patientIdMatches = inputPatientId ? countMatches(resultRows, (result) => normalizeIdentifier(result.patientId) === inputPatientId) : 0;
-  const patientNameMatches = inputPatientName ? countMatches(resultRows, (result) => normalizePatientName(result.patientName) === inputPatientName) : 0;
+  const patientNameMatches = inputPatientName ? countMatches(resultRows, (result) => options.requirePatientDob
+    ? patientNamesMatch(rowData["Patient Name"], result.patientName)
+    : normalizePatientName(result.patientName) === inputPatientName) : 0;
+
+  let comparisonLines;
+  if (options.requirePatientDob) {
+    const inputDob = normalizeDate(rowData["Patient DOB"]);
+    const dobMatches = inputDob ? countMatches(resultRows, (result) => result.patientDob === inputDob) : 0;
+    comparisonLines = [statusLine("DOB", inputDob ? compared : 0, dobMatches)];
+  } else {
+    const inputCharge = normalizeMoney(rowData.Charges);
+    const inputMemberId = normalizeIdentifier(rowData["Subscriber No"]);
+    const inputPatientId = normalizeIdentifier(rowData["Patient ID"]);
+    const chargeMatches = inputCharge ? countMatches(resultRows, (result) => normalizeMoney(result.billedAmount) === inputCharge) : 0;
+    const memberMatches = inputMemberId ? countMatches(resultRows, (result) => normalizeIdentifier(result.memberId) === inputMemberId) : 0;
+    const patientIdMatches = inputPatientId ? countMatches(resultRows, (result) => normalizeIdentifier(result.patientId) === inputPatientId) : 0;
+    comparisonLines = [
+      statusLine("Charges/Billed Amount", Boolean(inputCharge), chargeMatches, rowData.Charges),
+      statusLine("Member ID", Boolean(inputMemberId), memberMatches, rowData["Subscriber No"]),
+      statusLine("Patient ID", Boolean(inputPatientId), patientIdMatches, rowData["Patient ID"]),
+    ];
+  }
 
   return [
     `Source Tab: ${options.sourceTab || "blank"}`,
@@ -64,9 +82,7 @@ function buildMatchDetails(options) {
     `Match Rule: ${options.matchLabel || "blank"}`,
     `Final matched rows: ${matchedRows.length}/${compared}`,
     statusLine("Service Date", Boolean(inputDate), dateMatches, rowData["Service Date"]),
-    statusLine("Charges/Billed Amount", Boolean(inputCharge), chargeMatches, rowData.Charges),
-    statusLine("Member ID", Boolean(inputMemberId), memberMatches, rowData["Subscriber No"]),
-    statusLine("Patient ID", Boolean(inputPatientId), patientIdMatches, rowData["Patient ID"]),
+    ...comparisonLines,
     statusLine("Patient Name", Boolean(inputPatientName), patientNameMatches, rowData["Patient Name"]),
     buildReturnedRowsSummary(resultRows),
   ].join("\n");

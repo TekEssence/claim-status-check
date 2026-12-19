@@ -221,8 +221,10 @@ function normalizeMoney(value) {
 }
 
 function normalizeDateText(value) {
-  const match = String(value || "").match(/\d{2}\/\d{2}\/\d{4}/);
-  return match ? match[0] : "";
+  const match = String(value || "").match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+  if (!match) return "";
+  const [, month, day, year] = match;
+  return `${month.padStart(2, "0")}/${day.padStart(2, "0")}/${year}`;
 }
 
 function parseDateValue(value) {
@@ -246,9 +248,72 @@ async function readColumnHeaders(frame) {
   return headers.map((header) => header.replace(/\s+/g, " ").trim().toLowerCase());
 }
 
+async function readCharmResultFields(row, includePatientIdentity) {
+  const fields = await row.evaluate((resultRow, includeIdentity) => {
+    const cells = Array.from(resultRow.cells);
+    const headerRows = Array.from(resultRow.closest("table")?.tHead?.rows || []);
+    const headers = headerRows.flatMap((headerRow) => Array.from(headerRow.cells));
+    const lastHeaders = Array.from(headerRows.at(-1)?.cells || []);
+    const countColumns = (tableCells) => tableCells.reduce((count, cell) => count + cell.colSpan, 0);
+    const hasAlignedColumns = countColumns(lastHeaders) === countColumns(cells)
+      && [...headers, ...cells].every((cell) => cell.rowSpan === 1);
+
+    function findCell(fieldLabels) {
+      const isFieldLabel = (label) =>
+        fieldLabels.includes((label || "").toLowerCase().replace(/[\s_-]+/g, " ").trim());
+      const fieldHeaderIds = headers.filter((header) => isFieldLabel(header.textContent)).map((header) => header.id).filter(Boolean);
+      // Responsive tables may label the cell directly rather than aligning it with a header.
+      const labeledCell = cells.find((cell) => {
+        const labels = ["data-label", "data-field", "aria-label"].map((attribute) => cell.getAttribute(attribute));
+        const headerIds = (cell.getAttribute("headers") || "").split(/\s+/);
+        return labels.some(isFieldLabel) || headerIds.some((id) => fieldHeaderIds.includes(id));
+      });
+      if (labeledCell) return labeledCell;
+
+      const fieldIndex = lastHeaders.findIndex((header) => header.colSpan === 1 && isFieldLabel(header.textContent));
+      if (!hasAlignedColumns || fieldIndex < 0) return undefined;
+      const fieldColumn = countColumns(lastHeaders.slice(0, fieldIndex));
+      let column = 0;
+      for (const cell of cells) {
+        if (column === fieldColumn && cell.colSpan === 1) return cell;
+        column += cell.colSpan;
+      }
+      return undefined;
+    }
+
+    const readText = (cell) => cell?.innerText || cell?.textContent || "";
+    const readDate = (cell) => [readText(cell), cell?.querySelector("time[datetime]")?.dateTime || ""];
+    const serviceDate = readDate(findCell(["service date", "service dates", "service from date", "date of service", "service date range", "dos"]));
+    if (!includeIdentity) return { serviceDate };
+    return {
+      serviceDate,
+      patientDob: readDate(findCell(["dob", "patient dob", "member dob", "date of birth", "patient date of birth", "member date of birth", "birth date"])),
+      patientName: readText(findCell(["patient name", "member name", "patient", "member"])).trim(),
+    };
+  }, includePatientIdentity);
+  return {
+    serviceDate: normalizePortalDate(fields.serviceDate),
+    ...(includePatientIdentity ? {
+      patientDob: normalizePortalDate(fields.patientDob),
+      patientName: fields.patientName,
+    } : {}),
+  };
+}
+
+function normalizePortalDate(values) {
+  for (const value of values) {
+    const isoDate = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?=$|[T\s])/);
+    if (isoDate) return `${isoDate[2]}/${isoDate[3]}/${isoDate[1]}`;
+    const date = normalizeDateText(value);
+    if (date) return date;
+  }
+  return "";
+}
+
 function cellByHeader(cells, headers, headerName) {
   const target = String(headerName || "").toLowerCase();
-  const index = headers.findIndex((header) => header === target || header.includes(target));
+  const exactIndex = headers.indexOf(target);
+  const index = exactIndex >= 0 ? exactIndex : headers.findIndex((header) => header.includes(target));
   return index >= 0 ? cells[index] || "" : "";
 }
 
@@ -275,7 +340,7 @@ function inferStatus(cells) {
   return cells.find((cell) => /(IN\s*-?\s*PROCESS|PENDING|PAID|DENIED)/i.test(cell)) || "";
 }
 
-async function getResultRows(page) {
+async function getResultRows(page, projectId, requirePatientDob = false) {
   const frame = await getClaimStatusFrame(page);
   const headers = await readColumnHeaders(frame);
   const rows = frame.locator(SELECTORS.tableRows);
@@ -290,25 +355,33 @@ async function getResultRows(page) {
     }
 
     const statusText = await row.locator(".badge").first().innerText({ timeout: 1000 }).catch(() => inferStatus(cells));
-    const headerServiceDate = cellByHeader(cells, headers, "service dates");
-    const headerBilledAmount = cellByHeader(cells, headers, "billed amount");
+    const headerServiceDate = cellByHeader(cells, headers, "service dates")
+      || cellByHeader(cells, headers, "service date")
+      || cellByHeader(cells, headers, "service from date")
+      || cellByHeader(cells, headers, "date of service");
+    const headerBilledAmount = cellByHeader(cells, headers, "billed amount")
+      || cellByHeader(cells, headers, "total billed")
+      || cellByHeader(cells, headers, "total charges")
+      || cellByHeader(cells, headers, "claim amount");
     const headerClaimNumber = cellByHeader(cells, headers, "claim number") || cellByHeader(cells, headers, "claim #");
     const headerFinalizedDate = cellByHeader(cells, headers, "finalized date");
     const headerPatientAccountNumber = cellByHeader(cells, headers, "patient account number")
       || cellByHeader(cells, headers, "patient id");
     const headerPatientName = cellByHeader(cells, headers, "patient name")
       || cellByHeader(cells, headers, "member name");
+    const charmFields = projectId === "charm" ? await readCharmResultFields(row, requirePatientDob) : {};
     results.push({
       index,
       row,
       cells,
-      serviceDate: normalizeDateText(headerServiceDate) || inferServiceDate(cells),
+      serviceDate: charmFields.serviceDate ?? (normalizeDateText(headerServiceDate) || inferServiceDate(cells)),
       billedAmount: headerBilledAmount || inferBilledAmount(cells),
       claimNumber: headerClaimNumber || inferClaimNumber(cells),
       finalizedDate: normalizeDateText(headerFinalizedDate),
       finalizedDateValue: parseDateValue(headerFinalizedDate),
       patientId: headerPatientAccountNumber,
-      patientName: headerPatientName,
+      patientName: charmFields.patientName ?? headerPatientName,
+      patientDob: charmFields.patientDob,
       status: normalizeStatus(statusText || inferStatus(cells))
     });
   }
@@ -412,6 +485,7 @@ module.exports = {
   waitForSearchResultsToSettle,
   normalizeMoney,
   normalizeDateText,
+  readCharmResultFields,
   getPortalMessages,
   formatPortalMessages,
   getVisibleFieldValidationMessages,

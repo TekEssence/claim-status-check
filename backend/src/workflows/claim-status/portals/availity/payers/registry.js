@@ -10,6 +10,7 @@ const humanaWorkflow = require("./humana/registry");
 const molinaWorkflow = require("./molina/registry");
 const providenceHealthPlanWorkflow = require("./providence-health-plan/registry");
 const scanHealthWorkflow = require("./scan-health/registry");
+const sentaraHealthPlansWorkflow = require("./Sentara-HealthPlans/registry");
 const triwestTricareWorkflow = require("./triwest-tricare/registry");
 const triwestVaCcnWorkflow = require("./triwest-va-ccn/registry");
 const wellcareWorkflow = require("./wellcare/registry");
@@ -79,6 +80,10 @@ function getWorkflowForPayer({ inputPayerName, mappedPortalPayerName }) {
 
   if (mapped.includes("SCAN") || input.includes("SCAN")) {
     return scanHealthWorkflow;
+  }
+
+  if (mapped.includes("SENTARA HEALTH PLANS") || input.includes("SENTARA HEALTH PLANS")) {
+    return sentaraHealthPlansWorkflow;
   }
 
   if (

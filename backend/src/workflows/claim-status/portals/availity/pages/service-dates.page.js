@@ -8,7 +8,7 @@ const {
   hasInputProviderIdentifiers,
   verifyProviderNpiMatches,
 } = require("./provider-identifiers.page");
-const { normalizeDateText, throwIfVisibleFieldValidation } = require("./results.page");
+const { normalizeDateText, readCharmResultFields, throwIfVisibleFieldValidation } = require("./results.page");
 const { normalizeStatus } = require("../services/status-normalizer");
 
 const SERVICE_DATE_SELECTORS = {
@@ -394,7 +394,7 @@ function parseDateValue(value) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-async function readServiceDateResultRows(page) {
+async function readServiceDateResultRows(page, projectId, requirePatientDob = false) {
   const frame = await getClaimStatusFrame(page);
   const headers = await readColumnHeaders(frame);
   const rows = frame.locator(SERVICE_DATE_SELECTORS.tableRows);
@@ -411,15 +411,17 @@ async function readServiceDateResultRows(page) {
 
     const statusText = await row.locator(".badge").first().innerText({ timeout: 1000 }).catch(() => cellByHeader(normalizedCells, headers, "status"));
     const finalizedDate = cellByHeader(normalizedCells, headers, "finalized date");
+    const charmFields = projectId === "charm" ? await readCharmResultFields(row, requirePatientDob) : {};
     results.push({
       index,
       row,
       cells: normalizedCells,
-      serviceDate: normalizeDateText(cellByHeader(normalizedCells, headers, "service dates")),
+      serviceDate: charmFields.serviceDate ?? normalizeDateText(cellByHeader(normalizedCells, headers, "service dates")),
       billedAmount: cellByHeader(normalizedCells, headers, "billed amount"),
       claimNumber: cellByHeader(normalizedCells, headers, "claim number"),
       memberId: cellByAnyHeader(normalizedCells, headers, ["member id", "patient member id"]),
-      patientName: cellByAnyHeader(normalizedCells, headers, ["patient name", "member name", "patient", "member"]),
+      patientName: charmFields.patientName ?? cellByAnyHeader(normalizedCells, headers, ["patient name", "member name", "patient", "member"]),
+      patientDob: charmFields.patientDob,
       patientId: cellByAnyHeader(normalizedCells, headers, ["patient account number", "patient id", "patient number"]),
       finalizedDate: normalizeDateText(finalizedDate),
       finalizedDateValue: parseDateValue(finalizedDate),

@@ -481,17 +481,17 @@ async function processValidRow(
   }
 
   const portalState = selections.state;
-  const normalizedPortalState = normalizeStateKey(portalState);
-  if (portalState && automationState.selectedState !== normalizedPortalState) {
-    const stateChanged = await selectState(page, portalState);
-    automationState.selectedState = normalizedPortalState;
-    if (stateChanged) {
-      automationState.selectedOrganization = "";
-      automationState.selectedPayer = "";
-      automationState.claimStatusOpened = false;
-      await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
-    }
-  }
+  // Skip state selection - state is already set from input/selection rules
+  // if (portalState && automationState.selectedState !== normalizeStateKey(portalState)) {
+  //   const stateChanged = await selectState(page, portalState);
+  //   automationState.selectedState = normalizeStateKey(portalState);
+  //   if (stateChanged) {
+  //     automationState.selectedOrganization = "";
+  //     automationState.selectedPayer = "";
+  //     automationState.claimStatusOpened = false;
+  //     await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
+  //   }
+  // }
 
   if (!automationState.claimStatusOpened) {
     await openClaimStatus(page, { forceOpen: true });
@@ -499,36 +499,37 @@ async function processValidRow(
   }
 
   const organization = selections.organization;
-  if (
-    organization &&
-    automationState.selectedOrganization &&
-    !sameSelectionText(automationState.selectedOrganization, organization)
-  ) {
-    await page.reload({ waitUntil: "domcontentloaded", timeout: 45000 });
-    await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
-    await openClaimStatus(page, { forceOpen: true });
-    automationState.claimStatusOpened = true;
-    automationState.selectedOrganization = "";
-    automationState.selectedPayer = "";
-  }
+  // Organization selection skipped - proceeding same as anthem-ca workflow
+  // if (
+  //   organization &&
+  //   automationState.selectedOrganization &&
+  //   !sameSelectionText(automationState.selectedOrganization, organization)
+  // ) {
+  //   await page.reload({ waitUntil: "domcontentloaded", timeout: 45000 });
+  //   await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
+  //   await openClaimStatus(page, { forceOpen: true });
+  //   automationState.claimStatusOpened = true;
+  //   automationState.selectedOrganization = "";
+  //   automationState.selectedPayer = "";
+  // }
 
-  if (organization && !sameSelectionText(automationState.selectedOrganization, organization)) {
-    try {
-      await selectOrganization(page, organization);
-    } catch (error) {
-      const message = friendlyAvailityError(error);
-      if (options.projectId !== "charm" || !isOrganizationSelectionError(message)) {
-        throw error;
-      }
-      await refreshOrganizationOptionsByStateToggle(page, portalState, automationState);
-      await selectOrganization(page, organization).catch((retryError) => {
-        const retryMessage = friendlyAvailityError(retryError);
-        throw new Error(`Availity organization "${organization}" was not selected after refreshing state options from ${portalState || "(blank state)"}. Last error: ${retryMessage}`);
-      });
-    }
-    automationState.selectedOrganization = organization;
-    automationState.selectedPayer = "";
-  }
+  // if (organization && !sameSelectionText(automationState.selectedOrganization, organization)) {
+  //   try {
+  //     await selectOrganization(page, organization);
+  //   } catch (error) {
+  //     const message = friendlyAvailityError(error);
+  //     if (options.projectId !== "charm" || !isOrganizationSelectionError(message)) {
+  //       throw error;
+  //     }
+  //     await refreshOrganizationOptionsByStateToggle(page, portalState, automationState);
+  //     await selectOrganization(page, organization).catch((retryError) => {
+  //       const retryMessage = friendlyAvailityError(retryError);
+  //       throw new Error(`Availity organization "${organization}" was not selected after refreshing state options from ${portalState || "(blank state)"}. Last error: ${retryMessage}`);
+  //     });
+  //   }
+  //   automationState.selectedOrganization = organization;
+  //   automationState.selectedPayer = "";
+  // }
 
   if (!sameSelectionText(automationState.selectedPayer, selections.payer)) {
     await selectPayer(page, selections.payer);
@@ -583,7 +584,7 @@ export async function runAvailityClaimStatusJob(formData: FormData, context: Scr
       message: entry.line,
     });
   });
-  await log(`Availity input loaded: ${input.inputRows.length} row(s). Project: ${input.projectId}. Runnable supported payer rows: ${runnableTotal}. Available payers: Aetna, Anthem-CA, Blue Cross Blue Shield, Regence, Carelon Behavioral Health, Wellpoint, Wellcare, Humana, Central Health Medicare Plan, Health Net, Molina, Providence Health Plan, Scan Health, TRIWEST-TRICARE, TRIWEST-VA CCN.`);
+  await log(`Availity input loaded: ${input.inputRows.length} row(s). Project: ${input.projectId}. Runnable supported payer rows: ${runnableTotal}. Available payers: Aetna, Anthem-CA, Blue Cross Blue Shield, Regence, Carelon Behavioral Health, Wellpoint, Wellcare, Humana, Central Health Medicare Plan, Health Net, Molina, Providence Health Plan, Scan Health, SENTARA HEALTH PLANS, TRIWEST-TRICARE, TRIWEST-VA CCN.`);
   await context.emit({ type: "progress", completed: 0, total: totalRows });
 
   const emitOutputWorkbook = async (partial: boolean): Promise<void> => {

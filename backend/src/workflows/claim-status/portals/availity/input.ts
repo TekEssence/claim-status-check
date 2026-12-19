@@ -4,7 +4,7 @@ import { applyProjectColumnMapping, applyProjectPreprocessing, getProjectInputHe
 import type { AvailityCredentials, AvailityInput } from "./types";
 import type { AvailityProviderSelectionMode, AvailitySelectionRule, AvailityTabId } from "./config/projects";
 
-const SUPPORTED_PAYER_PATTERN = /\b(aetna|anthem|blue\s*cross|blue\s*shield|florida\s*blue|bcbs|bcbstx|regence|carefirst|carelon|bhomd|wellpoint|wellcare|humana|central\s*health|health\s*net|healthnet|molina|providence|scan|triwest|tricare)\b/i;
+const SUPPORTED_PAYER_PATTERN = /\b(aetna|anthem|blue\s*cross|blue\s*shield|florida\s*blue|bcbs|bcbstx|regence|carefirst|carelon|bhomd|wellpoint|wellcare|humana|central\s*health|health\s*net|healthnet|molina|providence|scan|sentara\s+health\s+plans|triwest|tricare)\b/i;
 
 export function isRunnableAvailityPayerName(payerName: string): boolean {
   return SUPPORTED_PAYER_PATTERN.test(asText(payerName));
