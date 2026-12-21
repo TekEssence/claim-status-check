@@ -9,6 +9,7 @@ export const humanaMedicarePpoPayer: WaystarPayerHandler = {
     "humana medicare ppo",
     "humana ppo",
     "humana medicare",
+    "Humana HMO Premier-Open Access	"
   ],
   requiredFields: ["memberId", "patientFirstName", "patientLastName", "dateOfBirth"],
   parseResult(payload, row) {

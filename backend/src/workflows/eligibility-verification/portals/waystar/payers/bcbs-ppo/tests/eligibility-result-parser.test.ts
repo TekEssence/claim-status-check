@@ -337,3 +337,48 @@ test("uses dependent Patient Information while retaining the subscriber member I
   assert.equal(result.sex, undefined);
   assert.equal(result.relationshipToSubscriber, "Child");
 });
+
+test("extracts effectiveDate using Eligibility Begin Date > Plan Date > Plan Begin Date priority", () => {
+  const row = { originalIndex: 6, raw: {} };
+
+  const allThree = parseWaystarEligibilityResult({
+    overallStatus: "Active Coverage",
+    healthBenefitPlanCoverage: { eligibilityBeginDate: "01/01/2026", eligibilityEndDate: "12/31/2026" },
+    subscriberCoverageInformation: { planDate: "02/01/2026 to 11/30/2026", planBeginDate: "03/01/2026" },
+  }, row, "bcbs-ppo");
+  assert.equal(allThree.effectiveDate, "01/01/2026");
+  assert.equal(allThree.terminationDate, "12/31/2026");
+
+  const planDateFallback = parseWaystarEligibilityResult({
+    overallStatus: "Active Coverage",
+    healthBenefitPlanCoverage: { eligibilityBeginDate: "" },
+    subscriberCoverageInformation: { planDate: "02/01/2026 to 11/30/2026", planBeginDate: "03/01/2026" },
+  }, row, "bcbs-ppo");
+  assert.equal(planDateFallback.effectiveDate, "02/01/2026");
+  assert.equal(planDateFallback.terminationDate, "11/30/2026");
+
+  const planBeginDateFallback = parseWaystarEligibilityResult({
+    overallStatus: "Active Coverage",
+    healthBenefitPlanCoverage: {},
+    subscriberCoverageInformation: { planDate: "", planBeginDate: "03/01/2026" },
+  }, row, "bcbs-of-al");
+  assert.equal(planBeginDateFallback.effectiveDate, "03/01/2026");
+  assert.equal(planBeginDateFallback.terminationDate, undefined);
+
+  const allMissing = parseWaystarEligibilityResult({
+    overallStatus: "Active Coverage",
+    healthBenefitPlanCoverage: { eligibilityBeginDate: null },
+    subscriberCoverageInformation: { planDate: undefined, planBeginDate: "   " },
+  }, row, "bcbs-of-al");
+  assert.equal(allMissing.effectiveDate, undefined);
+});
+
+test("preserves av-med effectiveDate priority", () => {
+  const result = parseWaystarEligibilityResult({
+    overallStatus: "Active Coverage",
+    healthBenefitPlanCoverage: { benefitBeginDate: "04/01/2026", eligibilityBeginDate: "01/01/2026" },
+    subscriberCoverageInformation: { planDate: "02/01/2026 to 11/30/2026", planBeginDate: "03/01/2026" },
+  }, { originalIndex: 7, raw: {} }, "av-med");
+
+  assert.equal(result.effectiveDate, "04/01/2026");
+});

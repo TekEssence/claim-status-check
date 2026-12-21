@@ -213,9 +213,28 @@ export function routeWaystarRowsByPayer(
     const payer = projectPayerId
       ? getWaystarPayer(projectPayerId, options.projectConfig?.id)
       : resolveWaystarPayer(insuranceName, options.payerMappings);
-    if (!payer ||
-      !isPayerEnabledForProject(payer.id, options.projectConfig) ||
-      !isPayerAllowedByProjectRoutingRules(payer.id, insuranceName, memberId, options.projectConfig)) {
+    const enabledForProject = payer ? isPayerEnabledForProject(payer.id, options.projectConfig) : false;
+    const allowedByRoutingRules = payer ? isPayerAllowedByProjectRoutingRules(payer.id, insuranceName, memberId, options.projectConfig) : false;
+    const isTargetUhcDebug = normalizeHeader(insuranceName) === "united healthcare";
+    if (isTargetUhcDebug) {
+      const failedCondition = !payer
+        ? "!payer"
+        : !enabledForProject
+          ? "!isPayerEnabledForProject"
+          : !allowedByRoutingRules
+            ? "!isPayerAllowedByProjectRoutingRules"
+            : "none";
+      console.info(`[waystar-uhc-diag] row ${JSON.stringify({
+        rowIndex,
+        projectId: options.projectConfig?.id ?? "default",
+        insuranceName,
+        normalizedInsuranceName: normalizeHeader(insuranceName),
+        projectPayerId: projectPayerId ?? null,
+        resolvedPayerId: payer?.id ?? null,
+        failedCondition,
+      })}`);
+    }
+    if (!payer || !enabledForProject || !allowedByRoutingRules) {
       unsupportedRows.push({ rowIndex, insuranceName });
       return;
     }
@@ -329,9 +348,29 @@ function resolveWaystarPayer(
   if (normalizedInsuranceName === normalizeHeader("Aetna Health Plans")) {
     return matchWaystarPayer(insuranceName);
   }
-  const mapping = payerMappings.find(
+  const matchingMappings = payerMappings.filter(
     (entry) => normalizeHeader(entry.inputInsurancePayerState) === normalizedInsuranceName,
   );
+  const mapping = matchingMappings[0];
+  if (normalizedInsuranceName === "united healthcare") {
+    const portalMatch = mapping ? matchWaystarPayerByPortalName(mapping.payerPortal) : null;
+    console.info(`[waystar-uhc-diag] resolveWaystarPayer ${JSON.stringify({
+      insuranceName,
+      normalizedInsuranceName,
+      matchingMappingCount: matchingMappings.length,
+      matchingMappings: matchingMappings.map((entry) => ({
+        inputInsurancePayerState: entry.inputInsurancePayerState,
+        payerPortal: entry.payerPortal,
+      })),
+      selectedMapping: mapping
+        ? {
+            inputInsurancePayerState: mapping.inputInsurancePayerState,
+            payerPortal: mapping.payerPortal,
+          }
+        : null,
+      portalMatchId: portalMatch?.id ?? null,
+    })}`);
+  }
   if (mapping) {
     // A configured mapping is authoritative. Never silently fall back to the
     // input payer, because that can select a different Waystar payer.

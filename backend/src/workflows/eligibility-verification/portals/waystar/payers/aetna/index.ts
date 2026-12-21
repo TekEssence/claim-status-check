@@ -5,7 +5,7 @@ export const aetnaPayer: WaystarPayerHandler = {
   id: "aetna",
   name: "AETNA",
   portalPayerName: "Aetna (60054)",
-  insuranceNameAliases: ["aetna", "aetna insurance", "aetna health plans"],
+  insuranceNameAliases: ["aetna", "aetna insurance", "aetna health plans", "aetna open access manage choice", "Meritain Health", "Meritain Healthcare", "Aetna Meritain"],
   credentialProject: "FL2",
   requiredFields: ["memberId", "patientFirstName", "patientLastName", "dateOfBirth"],
   parseResult(payload, row) {

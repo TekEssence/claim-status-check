@@ -12,6 +12,8 @@ import { aarpMedicareCompletePayer } from "./payers/aarp-medicare-complete";
 import { unitedHealthcareAllStatesPayer } from "./payers/united-healthcare-all-states";
 import { goldenRuleUhcPayer } from "./payers/golden-rule-uhc";
 import { surestUhcPayer } from "./payers/surest-uhc";
+import { unitedHealthcarePayer } from "./payers/united-healthcare-all-states/united-healthcare";
+import { usHealthGroupUhcPayer } from "./payers/united-healthcare-all-states/us-health-group-uhc";
 import { amerigroupWellpointPayer } from "./payers/amerigroup";
 import { bayCarePlusMedicareAdvantagePayer } from "./payers/baycare-plus-medicare-advantage";
 import { bcbsPpoPayer } from "./payers/bcbs-ppo";
@@ -23,6 +25,13 @@ import { railroadMedicarePayer } from "./payers/railroad-medicare";
 import { avMedPayer } from "./payers/av-med";
 import { humanaMedicarePpoPayer } from "./payers/humana-medicare-ppo";
 import { umrPayer } from "./payers/umr";
+import { webtpaPayer } from "./payers/webtpa";
+import { tricarePayer } from "./payers/tricare";
+import { bcbsOfAlPayer } from "./payers/bcbs-of-al";
+import { marpaiPayer } from "./payers/marpai";
+import { curativeFirstHealthPayer } from "./payers/curative-first-health";
+import { champVAPayer } from "./payers/champva";
+import { freedomHealthcarePayer } from "./payers/freedom-healthcare";
 import type { WaystarPayerHandler } from "./payers/types";
 import { medRevenueBlueShieldPayer } from "./payers/blue-shield";
 import { medRevenueScanPayer } from "./payers/scan";
@@ -49,6 +58,8 @@ export const waystarPayerRegistry = {
   "aetna-life-insurance": aetnaLifeInsurancePayer,
   "aetna-pos": aetnaPosPayer,
   "aarp-medicare-complete": aarpMedicareCompletePayer,
+  "united-healthcare": unitedHealthcarePayer,
+  "us-health-group-uhc": usHealthGroupUhcPayer,
   "united-healthcare-all-states": unitedHealthcareAllStatesPayer,
   "golden-rule-uhc": goldenRuleUhcPayer,
   "surest-uhc": surestUhcPayer,
@@ -67,6 +78,15 @@ export const waystarPayerRegistry = {
   healthscope: healthscopePayer,
   "freedom-life-insurance": freedomLifeInsurancePayer,
   umr: umrPayer,
+  webtpa: webtpaPayer,
+  "bcbs-blue-choice": bcbsPpoPayer,
+  "humana-hmo-premier-open-access": humanaMedicarePpoPayer,
+  tricare: tricarePayer,
+  "bcbs-of-al": bcbsOfAlPayer,
+  marpai: marpaiPayer,
+  "curative-first-health": curativeFirstHealthPayer,
+  champva: champVAPayer,
+  "freedom-healthcare": freedomHealthcarePayer,
 } satisfies Record<string, WaystarPayerHandler>;
 
 export function getWaystarPayer(payerId: string, projectId?: string): WaystarPayerHandler {
@@ -174,12 +194,14 @@ export function matchWaystarPayerByPortalName(portalPayerName: string): WaystarP
   const normalizedPortalName = normalizeLookupValue(portalPayerName);
   if (!normalizedPortalName) return null;
 
-  return Object.values(waystarPayerRegistry).find((payer) => {
-    const registeredPortalName = normalizeLookupValue(payer.portalPayerName);
-    return registeredPortalName === normalizedPortalName ||
-      registeredPortalName.startsWith(`${normalizedPortalName} `) ||
-      normalizedPortalName.startsWith(`${registeredPortalName} `);
-  }) ?? null;
+  return Object.values(waystarPayerRegistry).find((payer) =>
+    [payer.portalPayerName, ...(payer.portalPayerNameAliases ?? [])].some((candidate) => {
+      const registeredPortalName = normalizeLookupValue(candidate);
+      return registeredPortalName === normalizedPortalName ||
+        registeredPortalName.startsWith(`${normalizedPortalName} `) ||
+        normalizedPortalName.startsWith(`${registeredPortalName} `);
+    })
+  ) ?? null;
 }
 
 function normalizeLookupValue(value: string): string {

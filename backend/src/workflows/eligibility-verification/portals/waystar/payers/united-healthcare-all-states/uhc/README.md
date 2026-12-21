@@ -1,5 +1,5 @@
-# United HealthCare
+# UHC
 
 Status: implemented through the parent `united-healthcare-all-states` handler.
 
-Waystar portal payer: `United Healthcare(87726)`
+Waystar portal payer: `UHC (87726)`

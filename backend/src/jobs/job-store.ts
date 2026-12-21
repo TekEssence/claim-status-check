@@ -119,7 +119,13 @@ export function emitScrapeJobEvent(jobId: string, data: StreamEvent): void {
   };
   job.events.push(event);
   job.updatedAt = Date.now();
-  job.subscribers.forEach((subscriber) => subscriber(event));
+  job.subscribers.forEach((subscriber) => {
+    try {
+      subscriber(event);
+    } catch {
+      // Closed or failing stream subscribers should not break event delivery.
+    }
+  });
   emitListeners.forEach((listener) => {
     try {
       listener(jobId, data, job);

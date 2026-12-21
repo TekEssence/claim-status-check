@@ -67,7 +67,7 @@ test("creates a Waystar output workbook with verified inputs, results, and row e
   const headerValues = styledSheet.getRow(1).values as unknown[];
   assert.deepEqual(headerValues.slice(5), [
     "Coverage Status", "Eff Date", "End Date", "Other Ins",
-    "Other Ins Eff Date", "Relationship to Subscriber", "Plan Type", "Bot Insurance Type", "error",
+    "Other Ins Eff Date", "Relationship to Subscriber", "Plan Type", "Bot Insurance Type", "Comments", "error",
   ]);
 
   const workbook = XLSX.read(output, { type: "buffer" });

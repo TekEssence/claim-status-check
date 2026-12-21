@@ -87,13 +87,44 @@ export function formatWaystarInsuranceType(insuranceType?: string, planType?: st
   return base ? `${base} (${planKind})` : planKind;
 }
 
-export function formatWaystarCoverageStatus(result: EligibilityResult | undefined): "active" | "inactive" | "Subscriber Not Found" | "error" {
-  if (String(result?.coverageStatus ?? "") === "Subscriber Not Found") {
-    return "Subscriber Not Found";
+export function extractWaystarPayerResponseReason(result: EligibilityResult | undefined): string {
+  return medRevenuePayerResponseReason(result);
+}
+
+export function isWaystarSubscriberNotFound(result: EligibilityResult | undefined): boolean {
+  if (!result) return false;
+  const planStatus = String(result.planStatus ?? "").trim();
+  const metadata = (result.metadata ?? {}) as Record<string, unknown>;
+  const payerReason = extractWaystarPayerResponseReason(result);
+  const candidates = [
+    planStatus,
+    payerReason,
+    String(metadata.overallStatus ?? ""),
+    String(metadata.planStatus ?? ""),
+    String(metadata.status ?? ""),
+  ];
+  return candidates.some((value) => /\b(?:subscriber(?:\s*\/\s*insured)?|member)\s+not\s+found\b/i.test(value));
+}
+
+export function formatWaystarCoverageStatus(
+  result: EligibilityResult | undefined,
+): string {
+  if (result?.coverageStatus === "active" || result?.coverageStatus === "inactive") {
+    return result.coverageStatus;
   }
-  return result?.coverageStatus === "active" || result?.coverageStatus === "inactive"
-    ? result.coverageStatus
-    : "error";
+  if (isWaystarSubscriberNotFound(result)) {
+    const reason = extractWaystarPayerResponseReason(result).replace(/^reason\s*:\s*/i, "").trim();
+    return reason || "Subscriber Not Found";
+  }
+  const planStatus = String(result?.planStatus ?? "").trim();
+  if (planStatus) {
+    return planStatus;
+  }
+  const coverageStatus = String(result?.coverageStatus ?? "").trim();
+  if (coverageStatus && coverageStatus !== "unknown" && coverageStatus !== "error") {
+    return coverageStatus;
+  }
+  return "error";
 }
 
 export function sanitizeWaystarErrorMessage(message?: string): string {
@@ -250,15 +281,6 @@ export async function buildWaystarOutputWorkbook(options: {
 
   const outputColumns = [
     ...BCBS_OUTPUT_COLUMNS,
-    {
-      header: "error",
-      value: (_row: EligibilityInputRow | undefined, result: EligibilityResult | undefined, error: string | undefined) =>
-        sanitizeWaystarErrorMessage(error || (!result
-          ? "Eligibility row was not processed before output was created."
-          : result.coverageStatus === "error" || result.coverageStatus === "unknown"
-          ? result.planStatus || "The payer response did not establish eligibility."
-          : "")),
-    },
     { header: "Comments", value: (_row: EligibilityInputRow | undefined, result: EligibilityResult | undefined) => {
       const insuranceName = getPrimaryInsuranceName(_row);
       const coverageStatus = result?.coverageStatus || "";
@@ -268,6 +290,15 @@ export async function buildWaystarOutputWorkbook(options: {
       const insuranceType = result?.insuranceType || "";
       return `The patient's insurance coverage with ${insuranceName} is ${coverageStatus}, effective from ${effDate}, under the ${planType} plan, with the subscriber relationship as ${relationship} and insurance type as ${insuranceType}.`;
     }},
+    {
+      header: "error",
+      value: (_row: EligibilityInputRow | undefined, result: EligibilityResult | undefined, error: string | undefined) =>
+        sanitizeWaystarErrorMessage(error || (!result
+          ? "Eligibility row was not processed before output was created."
+          : result.coverageStatus === "error" || result.coverageStatus === "unknown"
+          ? result.planStatus || "The payer response did not establish eligibility."
+          : "")),
+    },
   ];
   stripExistingWaystarOutputColumns(sheet, outputColumns.map((column) => column.header));
   const outputStartColumn = sheet.columnCount + 1;
@@ -298,10 +329,15 @@ export async function buildWaystarOutputWorkbook(options: {
     const result = options.results.get(rowIndex);
     const error = options.errors.get(rowIndex);
     const worksheetRow = sheet.getRow(rowIndex);
+    let maxLines = 1;
     outputColumns.forEach((column, offset) => {
       const cell = worksheetRow.getCell(outputStartColumn + offset);
-      cell.value = formatOutputValue(column.value(row, result, error)) as ExcelJS.CellValue;
-cell.alignment = { vertical: "top", wrapText: true };
+      const formatted = formatOutputValue(column.value(row, result, error));
+      if (typeof formatted === "string" && formatted.includes("\n")) {
+        maxLines = Math.max(maxLines, formatted.split(/\r?\n/).length);
+      }
+      cell.value = formatted as ExcelJS.CellValue;
+      cell.alignment = { vertical: "top", wrapText: true };
       {
         cell.border = {
           top: { style: "thin", color: { argb: "FFD9E2F3" } },
@@ -311,6 +347,9 @@ cell.alignment = { vertical: "top", wrapText: true };
         };
       }
     });
+    if (maxLines > 1) {
+      worksheetRow.height = Math.max(worksheetRow.height || 15, maxLines * 16);
+    }
   }
 
   return Buffer.from(await workbook.xlsx.writeBuffer());

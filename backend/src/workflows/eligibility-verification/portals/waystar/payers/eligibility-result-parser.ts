@@ -124,14 +124,12 @@ export function parseWaystarEligibilityResult(
     ? asText(coverage?.planSponsor) || asText(subscriberCoverage.planSponsor) || coveragePlanType
     : coveragePlanType;
   const planName = coveragePlanName;
-  const effectiveDate =
-    asText(coverage?.eligibilityBeginDate) ||
-    planDateRange.effectiveDate ||
-    asText(subscriberCoverage.planBeginDate) ||
-    (payerId === "av-med" ? asText(coverage?.benefitBeginDate) : undefined);
-  const terminationDate =
-    asText(coverage?.eligibilityEndDate) ||
-    planDateRange.terminationDate;
+  const effectiveDate = payerId === "av-med"
+    ? asText(coverage?.benefitBeginDate) || asText(subscriberCoverage.planBeginDate) || asText(coverage?.eligibilityBeginDate)
+    : asText(coverage?.eligibilityBeginDate) ||
+      splitPlanDateRange(asText(subscriberCoverage.planDate)).effectiveDate ||
+      asText(subscriberCoverage.planBeginDate);
+  const terminationDate = asText(coverage?.eligibilityEndDate) || planDateRange.terminationDate;
   const professionalOffice = selectProfessionalOfficeBenefits(
     result.professionalOffice,
     coverage?.benefitSections,

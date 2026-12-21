@@ -124,11 +124,21 @@ export async function POST(req: Request) {
       payerId,
       projectId: projectId || undefined,
       emit: async (event) => {
-        emitScrapeJobEvent(job.id, event);
-        if (partialOutput?.record(event)) {
-          await savePartialOutput().catch((error) => console.error("Eligibility partial workbook upload failed", error));
-        }
-      },
+  console.log("[DEBUG] BEFORE emitScrapeJobEvent");
+  emitScrapeJobEvent(job.id, event);
+  console.log("[DEBUG] AFTER emitScrapeJobEvent");
+
+  console.log("[DEBUG] BEFORE partialOutput.record");
+  if (partialOutput?.record(event)) {
+    console.log("[DEBUG] BEFORE savePartialOutput");
+    await savePartialOutput().catch((error) =>
+      console.error("Eligibility partial workbook upload failed", error)
+    );
+    console.log("[DEBUG] AFTER savePartialOutput");
+  }
+
+  console.log("[DEBUG] AFTER context.emit callback");
+},
       log: async (event) => emitScrapeJobEvent(job.id, { type: "log", ...event }),
       isCancelled: () => {
         const current = getScrapeJob(job.id);

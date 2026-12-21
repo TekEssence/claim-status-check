@@ -3,8 +3,17 @@ import type { EligibilityResult } from "../../types";
 export function medRevenueDisplayCoverageStatus(result: EligibilityResult | undefined): string {
   if (!result) return "";
   const planStatus = String(result.planStatus ?? "").trim();
-  if (result.payerId === "medicare" && /subscriber\s+not\s+found/i.test(planStatus)) {
+  if (/\b(?:subscriber|member)\s+not\s+found\b/i.test(planStatus)) {
     return "Subscriber Not Found";
   }
-  return String(result.metadata?.medRevenueMedicarePartBStatus ?? result.coverageStatus ?? "");
+  if (result.metadata?.medRevenueMedicarePartBStatus) {
+    return String(result.metadata.medRevenueMedicarePartBStatus);
+  }
+  if (result.coverageStatus === "active" || result.coverageStatus === "inactive") {
+    return result.coverageStatus;
+  }
+  if (planStatus) {
+    return planStatus;
+  }
+  return String(result.coverageStatus ?? "");
 }

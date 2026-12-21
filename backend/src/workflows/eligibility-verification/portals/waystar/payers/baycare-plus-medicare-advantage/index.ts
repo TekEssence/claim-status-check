@@ -5,7 +5,8 @@ export const bayCarePlusMedicareAdvantagePayer: WaystarPayerHandler = {
   id: "baycare-plus-medicare-advantage",
   name: "BayCare Plus Medicare Advantage",
   portalPayerName: "BayCare Plus Medicare Advantage (81079)",
-  insuranceNameAliases: ["baycare plus medicare advantage", "baycare plus"],
+  insuranceNameAliases: ["baycare plus medicare advantage", "baycare plus",
+    "Baycare Plus Medicare Advantage",],
   credentialProject: "FL2",
   requiredFields: ["memberId", "patientFirstName", "patientLastName", "dateOfBirth"],
   parseResult(payload, row) {

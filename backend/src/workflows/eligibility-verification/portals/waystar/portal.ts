@@ -441,12 +441,32 @@ export async function openEligibilityInquiry(page: Page): Promise<Page> {
     return existingInquiryPage;
   }
 
-  // No reusable DDE/Response popup was found. Open a new inquiry window.
+  // Ensure the original Waystar page is ready to open another inquiry.
+  await page.bringToFront().catch(() => {});
+
+  const eligibilityButton = page
+    .locator(WAYSTAR_SELECTORS.navigation.eligibility)
+    .first();
+
+  await eligibilityButton.waitFor({
+    state: "visible",
+    timeout: 30000,
+  });
+
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     if (/login\.zirmed\.com/i.test(page.url())) {
       throw new Error("Waystar session expired and redirected to login (login.zirmed.com).");
+    }
+    const popupPromise = page.context().waitForEvent("page", { timeout: 15000 }).catch(() => null);
+
+    if (pendoStillBlocking) {
+      // A forced pointer click still lands on Pendo's backdrop. Activating the
+      // real input through the DOM invokes Waystar's onclick handler directly.
+      await eligibilityButton.evaluate((element: HTMLInputElement) => element.click());
+    } else {
+      await eligibilityButton.click();
     }
     console.log(
       `[DEBUG] Opening new Waystar eligibility inquiry. Attempt ${attempt}/2`,
@@ -957,10 +977,7 @@ export async function submitWaystarInquiry(options: {
   await waitForEnabled(submitBtn, "Submit Inquiry");
   await verifySelectedServiceType(inquiryPage, expectedServiceType);
   console.log("[DEBUG] Submit button enabled, clicking");
-  await Promise.all([
-    inquiryPage.waitForLoadState("networkidle").catch(() => {}),
-    submitBtn.click(),
-  ]);
+  await submitBtn.click();
   console.log("[DEBUG] Submit clicked");
 
   await inquiryPage.waitForTimeout(500);
@@ -1524,7 +1541,7 @@ const dataId = header.getAttribute("data-id");
       fullPayerResponse,
     };
   }, {
-    extractPayerResponse: Boolean(options.projectConfig?.settings?.extractPayerResponseReason),
+    extractPayerResponse: true,
     extractFullPayerResponse: Boolean(options.projectConfig?.extractFullPayerResponse),
     extractSecondaryCoverage: Boolean(options.projectConfig?.extractSecondaryCoverage),
     exactUmrDates: Boolean(options.projectConfig?.exactUmrDates),
@@ -2083,10 +2100,7 @@ async function selectPayerByName(page: Page, payerName: string, projectConfig?: 
       } else if (projectConfig?.payerSearchText && requireExactSuggestionCommit) {
         throw new Error(`Waystar search "${searchTerm}" did not return the exact payer ${payerName}. No payer was selected.`);
       } else if (searchTerm === payerName) {
-        if (projectConfig?.restorePatientLookup && requireExactSuggestionCommit) {
-          throw new Error(`Waystar exact payer suggestion ${payerName} was not available. Typed text alone cannot confirm payer selection.`);
-        }
-        await commitTypedPayerSelection(payerInput);
+        throw new Error(`Waystar exact payer suggestion ${payerName} was not available. Typed text alone cannot confirm payer selection.`);
       }
 
       if (skipProviderReadiness) {
@@ -2266,7 +2280,25 @@ export async function restoreMedRevenuePatientLookup(page: Page, memberIdAndDobO
 
 async function selectPatientLookupOption(page: Page, lookupCode: string): Promise<void> {
   const lookup = page.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first();
-  await lookup.waitFor({ state: "visible", timeout: 30000 });
+  try {
+    await lookup.waitFor({ state: "visible", timeout: 30000 });
+  } catch (error) {
+    const currentUrl = page.url();
+    const title = await page.title().catch(() => "");
+    const lookupCount = await page.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).count().catch(() => -1);
+    const fieldsVisible = await Promise.all([
+      page.locator(WAYSTAR_SELECTORS.inquiry.memberId).first().isVisible().catch(() => false),
+      page.locator(WAYSTAR_SELECTORS.inquiry.lastName).first().isVisible().catch(() => false),
+      page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().isVisible().catch(() => false),
+      page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().isVisible().catch(() => false),
+    ]).catch(() => [false, false, false, false]);
+    console.error(
+      `[Waystar] selectPatientLookupOption(${lookupCode}) timed out waiting for #PatientLookup:visible. ` +
+      `url=${currentUrl} title=${JSON.stringify(title)} lookupCount=${lookupCount} ` +
+      `fieldsVisible(memberId,lastName,firstName,dob)=${JSON.stringify(fieldsVisible)}`,
+    );
+    throw error;
+  }
   await waitForEnabled(lookup, "Waystar Look Up By");
   const options = await readWaystarSelectOptions(lookup);
   const expected = findWaystarPatientLookupOption(options, lookupCode);
@@ -2649,9 +2681,13 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
   });
   console.log(`[DEBUG] fillVerifiedText: ${label} visible, waiting for enabled`);
   await waitForEnabled(input, `Waystar ${label}`);
-  console.log(`[DEBUG] fillVerifiedText: ${label} enabled, typing`);
-  await humanType(input, value);
-  await commitInputValue(input);
+  console.log(`[DEBUG] fillVerifiedText: ${label} enabled, ${compareAsDate ? "filling" : "typing"}`);
+  if (compareAsDate) {
+    await input.fill(value);
+  } else {
+    await humanType(input, value);
+  }
+  await commitInputValue(input, compareAsDate);
   await page.waitForTimeout(50);
 
   let actualValue = await input.inputValue().catch(() => "");
@@ -2659,7 +2695,7 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
   if (!matches) {
     console.log(`[DEBUG] fillVerifiedText: ${label} first attempt did not retain the value, retrying with typeIntoWaystarInput`);
     await typeIntoWaystarInput(input, value, randomBetween(25, 40));
-    await commitInputValue(input);
+    await commitInputValue(input, compareAsDate);
     await page.waitForTimeout(150);
     actualValue = await input.inputValue().catch(() => "");
     matches = compareAsDate ? waystarDatesMatch(actualValue, value) : actualValue.trim() === value.trim();
@@ -2667,7 +2703,7 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
   if (!matches) {
     console.log(`[DEBUG] fillVerifiedText: ${label} second attempt did not retain the value, retrying with fill`);
     await input.fill(value);
-    await commitInputValue(input);
+    await commitInputValue(input, compareAsDate);
     await page.waitForTimeout(250);
     actualValue = await input.inputValue().catch(() => "");
     matches = compareAsDate ? waystarDatesMatch(actualValue, value) : actualValue.trim() === value.trim();
@@ -2678,7 +2714,10 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
   console.log(`[DEBUG] fillVerifiedText: ${label} filled successfully`);
 }
 
-async function commitInputValue(input: Locator): Promise<void> {
+async function commitInputValue(input: Locator, dismissDatePicker = false): Promise<void> {
+  if (dismissDatePicker) {
+    await input.page().keyboard.press("Escape").catch(() => {});
+  }
   await input.blur().catch(() => {});
 }
 
@@ -2832,6 +2871,7 @@ export async function verifyInquiryFieldsBeforeSubmit(
   },
   retryCount = 0,
 ): Promise<void> {
+  const startedAt = Date.now();
   console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit started, retryCount=${retryCount}`);
   const snapshot = await readInquirySnapshot(
     page,
@@ -2839,6 +2879,7 @@ export async function verifyInquiryFieldsBeforeSubmit(
     Boolean(expected.skipFirstName),
     Boolean(expected.skipDateOfBirth),
   );
+  console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit snapshot (${Date.now() - startedAt}ms):`, snapshot);
   const missing: string[] = [];
 
   if (!findWaystarServiceTypeOption([
@@ -2869,8 +2910,8 @@ export async function verifyInquiryFieldsBeforeSubmit(
     missing.push("Date of Birth changed or was cleared");
   }
 
-  if (missing.length > 0 && retryCount === 0) {
-    console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit: missing fields, retrying: ${missing.join(", ")}`);
+  if (missing.length > 0 && retryCount < 2) {
+    console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit: missing fields, retrying (attempt ${retryCount + 1}): ${missing.join(", ")}`);
     await dismissWaystarDatePicker(page);
     await selectServiceType(page, expected.serviceTypeCode);
     if (!expected.skipPatientLookup && patientLookupVisible && (expected.patientLookupCode === "10" || expected.patientLookupCode === "49")) {
@@ -2880,21 +2921,32 @@ export async function verifyInquiryFieldsBeforeSubmit(
     } else if (!expected.skipPatientLookup && patientLookupVisible && expected.requireSubscriberLookup) {
       await ensureWaystarSubscriberLookup(page);
     }
-    await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.memberId, expected.memberId, "Member ID");
-    await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.lastName, expected.lastName, "Last Name");
-    if (!expected.skipFirstName) {
+    if (missing.some((item) => item.startsWith("patientLookup="))) {
+      if (expected.patientLookupCode) {
+        await selectPatientLookupOption(page, expected.patientLookupCode);
+      } else if (expected.requireSubscriberLookup) {
+        await ensureWaystarSubscriberLookup(page);
+      }
+    }
+    if (!expected.skipFirstName && missing.some((item) => item.startsWith("firstName="))) {
       await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.firstName, expected.firstName, "First Name");
     }
-    if (!expected.skipDateOfBirth) {
+    if (!expected.skipDateOfBirth && missing.some((item) => item.startsWith("dateOfBirth="))) {
       await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.dateOfBirth, expected.dateOfBirth, "Date of Birth", true);
+      await dismissWaystarDatePicker(page);
     }
-    await dismissWaystarDatePicker(page);
-    return verifyInquiryFieldsBeforeSubmit(page, expected, 1);
+    if (missing.some((item) => item.startsWith("memberId="))) {
+      await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.memberId, expected.memberId, "Member ID");
+    }
+    if (missing.some((item) => item.startsWith("lastName="))) {
+      await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.lastName, expected.lastName, "Last Name");
+    }
+    return verifyInquiryFieldsBeforeSubmit(page, expected, retryCount + 1);
   }
   if (missing.length > 0) {
     throw new Error(`Waystar inquiry fields were not present on the page before submit after one refill. ${missing.join(", ")}.`);
   }
-  console.log("[DEBUG] verifyInquiryFieldsBeforeSubmit passed");
+  console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit passed (${Date.now() - startedAt}ms)`);
 }
 
 function waystarDatesMatch(actual: string, expected: string): boolean {
@@ -2914,8 +2966,8 @@ async function readInquirySnapshot(
   const serviceType = page.locator(WAYSTAR_SELECTORS.inquiry.serviceType).first();
   const selectedServiceOption = serviceType.locator("option:checked").first();
   const selectedService = {
-    value: await selectedServiceOption.getAttribute("value").then((value) => value || "").catch(() => ""),
-    label: (await selectedServiceOption.textContent().catch(() => "") || "").trim(),
+    value: await selectedServiceOption.getAttribute("value", { timeout: 1000 }).then((value) => value || "").catch(() => ""),
+    label: (await selectedServiceOption.textContent({ timeout: 1000 }).catch(() => "") || "").trim(),
   };
 
   // The BayCare inquiry form has no Patient Lookup control. Avoid querying a
@@ -2927,8 +2979,8 @@ async function readInquirySnapshot(
     if (await patientLookup.isVisible().catch(() => false)) {
       const selectedPatientLookupOption = patientLookup.locator("option:checked").first();
       selectedPatientLookup = {
-        value: await selectedPatientLookupOption.getAttribute("value").then((value) => value || "").catch(() => ""),
-        label: (await selectedPatientLookupOption.textContent().catch(() => "") || "").trim(),
+        value: await selectedPatientLookupOption.getAttribute("value", { timeout: 1000 }).then((value) => value || "").catch(() => ""),
+        label: (await selectedPatientLookupOption.textContent({ timeout: 1000 }).catch(() => "") || "").trim(),
       };
     }
   }
@@ -2938,14 +2990,14 @@ async function readInquirySnapshot(
     serviceTypeLabel: selectedService.label,
     patientLookupValue: selectedPatientLookup.value,
     patientLookupLabel: selectedPatientLookup.label,
-    memberId: await page.locator(WAYSTAR_SELECTORS.inquiry.memberId).first().inputValue().catch(() => ""),
-    lastName: await page.locator(WAYSTAR_SELECTORS.inquiry.lastName).first().inputValue().catch(() => ""),
+    memberId: await page.locator(WAYSTAR_SELECTORS.inquiry.memberId).first().inputValue({ timeout: 1000 }).catch(() => ""),
+    lastName: await page.locator(WAYSTAR_SELECTORS.inquiry.lastName).first().inputValue({ timeout: 1000 }).catch(() => ""),
     firstName: skipFirstName
       ? ""
-      : await page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().inputValue().catch(() => ""),
+      : await page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().inputValue({ timeout: 1000 }).catch(() => ""),
     dateOfBirth: skipDateOfBirth
       ? ""
-      : await page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().inputValue().catch(() => ""),
+      : await page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().inputValue({ timeout: 1000 }).catch(() => ""),
   };
 }
 
@@ -3132,6 +3184,9 @@ export function payerSearchTerms(payerName: string, projectConfig?: WaystarPayer
   }
 if (normalized.includes("united healthcare") && normalized.includes("all states")) {
     return ["UHC", payerName];
+  }
+  if (extractWaystarPayerId(payerName) === "84146" || normalized.includes("champva")) {
+    return ["ChampVA", "84146", payerName];
   }
   if (!normalized.includes("bcbs") && !normalized.includes("blue cross")) return [payerName];
 
