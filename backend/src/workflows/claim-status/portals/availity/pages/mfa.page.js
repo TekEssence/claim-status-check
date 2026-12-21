@@ -89,7 +89,7 @@ async function waitForMfaSubmitOutcome(page, previousUrl, timeoutMs = 20000) {
   return "timeout";
 }
 
-async function handleMfa(page, totpSecret, maxAttempts, totpTimeOffsetSeconds = 0, totpMinValidSeconds = 20, mfaConfig = {}) {
+async function handleMfa(page, totpSecret, maxAttempts, totpTimeOffsetSeconds = 0, totpMinValidSeconds = 20, mfaConfig = {}, manualMfa = false) {
   await dismissPasswordExpiryReminderIfPresent(page);
   const directCodePage = await isVisibleQuick(page, SELECTORS.codeInput, 4000);
 
@@ -138,6 +138,42 @@ async function handleMfa(page, totpSecret, maxAttempts, totpTimeOffsetSeconds = 
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     await humanDelay(700, 1500);
+
+    // If manual MFA is enabled (medrevenu), skip automatic OTP code generation
+    // and wait for user to enter the code manually
+    if (manualMfa) {
+      logger.info(`Manual MFA enabled - waiting for user to enter OTP code manually (attempt ${attempt}/${maxAttempts})`);
+      // Wait for code input to be visible, then skip code generation
+      const codeInput = page.locator(SELECTORS.codeInput);
+      await codeInput.waitFor({ state: "visible", timeout: 30000 }).catch(() => {
+        logger.error("Code input not visible after 30 seconds in manual MFA mode");
+      });
+      // Clear any existing content so user can enter fresh code
+      await codeInput.click();
+      await codeInput.press(process.platform === "darwin" ? "Meta+A" : "Control+A").catch(() => {});
+      await codeInput.press("Backspace").catch(() => {});
+      logger.info("Code field cleared - please enter the OTP code now");
+      // Wait for user to enter the code - we'll detect it by the code input becoming enabled/submit succeeds
+      // Skip OTP code generation and submission for manual mode
+      // Just wait and let the user complete the MFA
+      // We'll wait for the MFA submit outcome which will detect success/failure
+      const previousUrl = page.url();
+      await withRetry(
+        "Waiting for manual MFA code entry",
+        async () => {
+          // Check if we've successfully submitted (page URL changed or no invalid message)
+          const outcome = await waitForMfaSubmitOutcome(page, previousUrl, 10000);
+          if (outcome === "success") {
+            logger.success("Manual MFA code entered successfully");
+            return; // Exit the attempt loop
+          }
+        },
+        { retries: 3, retryDelayMs: 2000 }
+      );
+      // If we get here, MFA might not have succeeded, continue to next attempt or throw
+      logger.warn("Manual MFA - did not detect successful code entry, continuing to next attempt");
+      continue;
+    }
 
     let nowSec = Math.floor((Date.now() + totpTimeOffsetSeconds * 1000) / 1000);
     let secondsRemaining = 30 - (nowSec % 30);
