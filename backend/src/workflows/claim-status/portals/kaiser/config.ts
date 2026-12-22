@@ -6,6 +6,7 @@ export const kaiserConfig = {
     username: "#username, input[name='pf.username']",
     password: "#password, input[name='pf.pass']",
     submit: "#submitBtnID, input[type='submit'][value='Sign on']",
+    continueToOnlineAffiliate: "a#submit-btn:text-is('Continue to Online Affiliate Log On')",
     loginMessage: ".loginMsgWrap",
     loginMessageAccept: [
       "#toolbar1button1[title='Acknowledge and continue']",

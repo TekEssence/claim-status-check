@@ -375,7 +375,7 @@ async function acceptLoginMessageIfPresent(page: Page, context: ScraperContext, 
   const accept = await findVisibleLocator(page, kaiserConfig.selectors.loginMessageAccept, 5000);
   if (!accept) throw new Error("Kaiser login message appeared, but the Accept button was not visible.");
   await accept.click({ timeout: 10000 });
-  await waitForKaiserLoginOutcome(page, false);
+  await waitForKaiserLoginOutcome(page, context, false);
   await context.log({ level: "info", message: "Kaiser login message accepted." });
   return true;
 }
@@ -420,8 +420,9 @@ function safeKaiserLoginUrl(raw: string): string {
 
 class KaiserSignedOffError extends Error {}
 
-async function waitForKaiserLoginOutcome(page: Page, allowMessage: boolean): Promise<void> {
+async function waitForKaiserLoginOutcome(page: Page, context: ScraperContext, allowMessage: boolean): Promise<void> {
   const deadline = Date.now() + 60000;
+  let continuedToOnlineAffiliate = false;
   while (Date.now() < deadline) {
     const body = await visibleBodyText(page);
     if (/forbidden|access denied|an error has been reported/i.test(body)) {
@@ -434,6 +435,16 @@ async function waitForKaiserLoginOutcome(page: Page, allowMessage: boolean): Pro
         /\/(?:bye_msg\.asp|logout\.htm)(?:[?#]|$)/i.test(page.url()) ||
         await findVisibleLocator(page, "a:has-text('Sign on again')", 150)) {
       throw new KaiserSignedOffError("Kaiser signed off during login.");
+    }
+    if (!continuedToOnlineAffiliate) {
+      const continueButton = await findVisibleLocator(page, kaiserConfig.selectors.continueToOnlineAffiliate, 300);
+      if (continueButton) {
+        await page.waitForLoadState("load", { timeout: 30000 });
+        await context.log({ level: "info", message: "Clicking Continue to Online Affiliate Log On." });
+        await continueButton.click({ timeout: 10000 });
+        continuedToOnlineAffiliate = true;
+        continue;
+      }
     }
     if (allowMessage && await isKaiserLoginMessageVisible(page)) return;
     if (await findVisibleLocator(page, `${kaiserConfig.selectors.claimSearchCard}, ${kaiserConfig.selectors.claimsTopNav}`, 300)) return;
@@ -476,11 +487,11 @@ async function login(page: Page, input: Awaited<ReturnType<typeof parseKaiserInp
         if (!submit) throw new Error("Kaiser Sign on button was not visible.");
         await context.log({ level: "info", message: "Submitting Kaiser sign on once and waiting for the authentication outcome." });
         await submit.click({ timeout: 15000 });
-        await waitForKaiserLoginOutcome(page, true);
+        await waitForKaiserLoginOutcome(page, context, true);
         if (await isKaiserLoginMessageVisible(page)) {
           await acceptLoginMessageIfPresent(page, context, 8000);
         }
-        await waitForKaiserLoginOutcome(page, false);
+        await waitForKaiserLoginOutcome(page, context, false);
         await context.log({ level: "info", message: "Kaiser login completed; portal navigation is visible." });
         return;
       } catch (error) {
