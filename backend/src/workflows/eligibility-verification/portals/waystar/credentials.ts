@@ -59,9 +59,10 @@ export async function readWaystarCredentialProfiles(file: File): Promise<Waystar
       serviceTypeCode: normalizeServiceTypeCode(
         findValue(row, ["service type code", "service type", "ddlstccode"]) || DEFAULT_SERVICE_TYPE_CODE,
       ),
-      verificationAnswers: verificationAnswers.filter((entry) =>
-        !entry.username || normalizeHeader(entry.username) === normalizeHeader(username),
-      ),
+      verificationAnswers: [
+        ...verificationAnswers.filter((entry) => entry.username && normalizeHeader(entry.username) === normalizeHeader(username)),
+        ...verificationAnswers.filter((entry) => !entry.username),
+      ],
     }];
   });
 

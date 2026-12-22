@@ -794,6 +794,22 @@ function isWaystarSessionLoginError(message: string): boolean {
 
 export function safeWaystarDiagnostic(message: string): string {
   const normalized = message.toLowerCase();
+  if (normalized.includes("opened a browser challenge")) return "Waystar opened a browser challenge after login.";
+  if (normalized.includes("opened an access denied page")) return "Waystar opened an access denied page after login.";
+  if (normalized.includes("returned to the login form")) return "Waystar returned to the login form after sign in.";
+  if (normalized.includes("remained on the profile update page")) return "Waystar remained on the profile update page after login.";
+  if (normalized.includes("remained on the additional authentication page")) return "Waystar remained on the additional authentication page after Verify.";
+  if (normalized.includes("home opened but eligibility navigation")) return "Waystar home opened but Eligibility navigation was unavailable.";
+  if (normalized.includes("opened an unrecognized page")) return "Waystar opened an unrecognized page after login.";
+  if (normalized.includes("additional authentication question is not configured")) return "Waystar security question has no configured answer.";
+  if (normalized.includes("rejected the configured verification answer")) return "Waystar rejected the configured verification answer.";
+  if (normalized.includes("verify action received no response")) return "Waystar Verify action received no response.";
+  if (normalized.includes("verify action did not become enabled")) return "Waystar Verify action did not become enabled.";
+  if (normalized.includes("#btnverify") || normalized.includes("#verifybutton")) return "Waystar Verify button was unavailable.";
+  if (normalized.includes("verification answer is empty")) return "Waystar configured verification answer is empty.";
+  if (normalized.includes("verification answer field did not retain")) return "Waystar verification answer field changed the entered text.";
+  if (normalized.includes("verification answer") && normalized.includes("did not fill correctly")) return "Waystar verification answer field did not accept input.";
+  if (normalized.includes("did not show the additional authentication page")) return "Waystar did not open an authentication page after login.";
   if (normalized.includes("#ddlstccode") || normalized.includes("service type")) return "Waystar Service Type selection failed.";
   if (normalized.includes("#submitinquiry") || normalized.includes("submit inquiry")) return "Waystar Submit Inquiry action failed.";
   if (normalized.includes("#sbrid") || normalized.includes("member id")) return "Waystar Member ID entry failed.";
