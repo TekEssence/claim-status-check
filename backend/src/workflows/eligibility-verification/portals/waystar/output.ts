@@ -117,6 +117,12 @@ export function sanitizeWaystarErrorMessage(message?: string): string {
     if (normalized.includes("#dob") || normalized.includes("date of birth")) {
       return "Waystar Date of Birth field did not become ready before timeout. The row was not submitted.";
     }
+    if (normalized.includes("#ddlstccode") || normalized.includes("service type")) {
+      return "Waystar Service Type field did not become ready before timeout. The row was not submitted.";
+    }
+    if (normalized.includes("#submitinquiry") || normalized.includes("submit inquiry")) {
+      return "Waystar Submit Inquiry button did not become ready before timeout. The row was not submitted.";
+    }
     return "Waystar portal field did not become ready before timeout. The row was not submitted.";
   }
   if (/\btimeout\b/i.test(firstLine) || /\btimed out\b/i.test(firstLine)) {

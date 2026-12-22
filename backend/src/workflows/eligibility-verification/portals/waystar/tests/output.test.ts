@@ -2,7 +2,18 @@
 import test from "node:test";
 import ExcelJS from "exceljs";
 import * as XLSX from "xlsx";
-import { buildWaystarOutputWorkbook } from "../output";
+import { buildWaystarOutputWorkbook, sanitizeWaystarErrorMessage } from "../output";
+
+test("identifies service type and submit timeouts in the output error", () => {
+  assert.equal(
+    sanitizeWaystarErrorMessage("locator.selectOption: Timeout 30000ms exceeded.\nCall log:\n - waiting for locator('#ddlSTCCode:visible').first()"),
+    "Waystar Service Type field did not become ready before timeout. The row was not submitted.",
+  );
+  assert.equal(
+    sanitizeWaystarErrorMessage("locator.click: Timeout 30000ms exceeded.\nCall log:\n - waiting for locator('#SubmitInquiry:visible').first()"),
+    "Waystar Submit Inquiry button did not become ready before timeout. The row was not submitted.",
+  );
+});
 
 test("creates a Waystar output workbook with verified inputs, results, and row errors", async () => {
   const inputWorkbook = XLSX.utils.book_new();
