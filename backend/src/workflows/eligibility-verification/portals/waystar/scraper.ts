@@ -7,6 +7,7 @@ import { findWaystarCredentialsForPayer, readWaystarCredentialProfiles } from ".
 import { readWaystarEligibilityWorkbook } from "./input";
 import { getWaystarPayer } from "./payer-registry";
 import { loginToWaystar, submitWaystarInquiry } from "./portal";
+import { captureWaystarLoginErrorScreenshot } from "./login-diagnostics";
 import { buildWaystarOutputWorkbook, formatWaystarCoverageStatus, formatWaystarInsuranceType, sanitizeWaystarErrorMessage } from "./output";
 import { createEligibilityServiceSnapshots } from "../../partial-output";
 import { parseEligibilityProjectId, scopeEligibilityInputFile } from "../../projects";
@@ -439,6 +440,16 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
               eventName: "eligibility_payer_batch_failed",
               meta: { payerId: payer.id },
             });
+            const loginScreenshot = page ? await captureWaystarLoginErrorScreenshot(page) : null;
+            if (loginScreenshot) {
+              await context.emit({
+                type: "error_screenshot",
+                index: -1,
+                filename: `waystar-${payer.id}-authentication-error.jpg`,
+                image: loginScreenshot.toString("base64"),
+                mimeType: "image/jpeg",
+              });
+            }
             await context.emit({ type: "progress", completed: Math.min(completed, routing.totalRows), total: routing.totalRows });
             await publishSnapshot();
           }
