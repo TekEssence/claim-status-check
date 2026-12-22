@@ -608,12 +608,15 @@ export async function submitWaystarInquiry(options: {
     await verifyWaystarSelectedPayer(inquiryPage, payerName, options.projectConfig);
     console.log("[DEBUG] After verifyWaystarSelectedPayer");
   }
+  await dismissWaystarDatePicker(inquiryPage);
+  await ensureSelectedServiceType(inquiryPage, expectedServiceType);
   // Ensure Submit button is ready
   console.log("[DEBUG] Before submit button waitFor visible");
   const submitBtn = inquiryPage.locator(WAYSTAR_SELECTORS.inquiry.submit).first();
   await submitBtn.waitFor({ state: "visible", timeout: 10000 });
   console.log("[DEBUG] Submit button visible, waiting for enabled");
   await waitForEnabled(submitBtn, "Submit Inquiry");
+  await verifySelectedServiceType(inquiryPage, expectedServiceType);
   console.log("[DEBUG] Submit button enabled, clicking");
   await Promise.all([
     inquiryPage.waitForLoadState("networkidle").catch(() => {}),
@@ -1279,7 +1282,7 @@ export async function verifyWaystarSelectedPayer(page: Page, expected: string, c
       : await select.locator("option:checked").innerText();
     console.log(`[DEBUG] verifyWaystarSelectedPayer: expected=${expected}, actual=${actual}`);
     if (!matchesConfiguredWaystarPayer(actual, expected, config)) {
-      throw new Error(`Waystar payer changed or was not selected. Expected ${expected}, found ${actual || "blank"}. Inquiry was not submitted.`);
+      throw new Error("Waystar payer changed or was not selected. Inquiry was not submitted.");
     }
   }
   console.log("[DEBUG] verifyWaystarSelectedPayer passed");
@@ -1876,7 +1879,7 @@ export async function ensureWaystarSubscriberLookup(page: Page): Promise<void> {
         return;
       }
     } catch (error) {
-      console.log(`[DEBUG] ensureWaystarSubscriberLookup: attempt ${attempt + 1} failed: ${error instanceof Error ? error.message : error}`);
+      console.log(`[DEBUG] ensureWaystarSubscriberLookup: attempt ${attempt + 1} failed`);
       if (page.isClosed()) throw error;
     }
   }
@@ -2098,9 +2101,18 @@ async function clickAddCodeIfVisible(page: Page): Promise<void> {
 
 async function dismissWaystarDatePicker(page: Page): Promise<void> {
   await page.keyboard.press("Escape").catch(() => {});
+  await page.evaluate(() => {
+    const picker = document.querySelector<HTMLElement>("#ui-datepicker-div");
+    if (!picker || window.getComputedStyle(picker).display === "none") return;
+    const jquery = (window as typeof window & {
+      jQuery?: { datepicker?: { _hideDatepicker?: () => void } };
+    }).jQuery;
+    jquery?.datepicker?._hideDatepicker?.();
+    if (window.getComputedStyle(picker).display !== "none") picker.style.display = "none";
+  }).catch(() => {});
 }
 async function fillVerifiedText(page: Page, selector: string, value: string, label: string, compareAsDate = false): Promise<void> {
-  console.log(`[DEBUG] fillVerifiedText: ${label} started, selector=${selector}, value=${value}`);
+  console.log(`[DEBUG] fillVerifiedText: ${label} started`);
   const input = page.locator(selector).first();
   await input.waitFor({ state: "visible", timeout: 30000 }).catch(() => {
     throw new Error(`Waystar inquiry field ${label} was not visible after 30 seconds.`);
@@ -2115,7 +2127,7 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
   let actualValue = await input.inputValue().catch(() => "");
   let matches = compareAsDate ? waystarDatesMatch(actualValue, value) : actualValue.trim() === value.trim();
   if (!matches) {
-    console.log(`[DEBUG] fillVerifiedText: ${label} first attempt failed, actual=${actualValue}, retrying with typeIntoWaystarInput`);
+    console.log(`[DEBUG] fillVerifiedText: ${label} first attempt failed; retrying`);
     await typeIntoWaystarInput(input, value, randomBetween(25, 40));
     await commitInputValue(input);
     await page.waitForTimeout(150);
@@ -2123,7 +2135,7 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
     matches = compareAsDate ? waystarDatesMatch(actualValue, value) : actualValue.trim() === value.trim();
   }
   if (!matches) {
-    console.log(`[DEBUG] fillVerifiedText: ${label} second attempt failed, actual=${actualValue}, retrying with fill`);
+    console.log(`[DEBUG] fillVerifiedText: ${label} second attempt failed; retrying`);
     await input.fill(value);
     await commitInputValue(input);
     await page.waitForTimeout(250);
@@ -2131,9 +2143,9 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
     matches = compareAsDate ? waystarDatesMatch(actualValue, value) : actualValue.trim() === value.trim();
   }
   if (!matches) {
-    throw new Error(`Waystar ${label} did not fill correctly. Expected ${value}, found ${actualValue || "blank"}.`);
+    throw new Error(`Waystar ${label} did not fill correctly.`);
   }
-  console.log(`[DEBUG] fillVerifiedText: ${label} filled successfully, actual=${actualValue}`);
+  console.log(`[DEBUG] fillVerifiedText: ${label} filled successfully`);
 }
 
 async function commitInputValue(input: Locator): Promise<void> {
@@ -2144,7 +2156,6 @@ export async function verifyWaystarMemberIdAndDob(page: Page, memberId: string, 
   console.log("[DEBUG] verifyWaystarMemberIdAndDob started");
   const actualMemberId = await page.locator(WAYSTAR_SELECTORS.inquiry.memberId).first().inputValue();
   const actualDob = await page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().inputValue();
-  console.log(`[DEBUG] verifyWaystarMemberIdAndDob: expected memberId=${memberId}, actual=${actualMemberId}, expected DOB=${dateOfBirth}, actual=${actualDob}`);
   if (!memberId.trim() || actualMemberId.trim() !== memberId.trim() || !dateOfBirth || !waystarDatesMatch(actualDob, dateOfBirth)) {
     throw new Error("MedRevenue Member ID or Date of Birth did not retain the input value before submit.");
   }
@@ -2205,7 +2216,7 @@ export async function repairMedRevenueAetnaUmrPatientFields(
       if (value === undefined) continue;
       const actual = await page.locator(selector).first().inputValue();
       if (date ? !waystarDatesMatch(actual, value) : actual.trim() !== value.trim()) {
-        console.log(`[DEBUG] repairMedRevenueAetnaUmrPatientFields: refilling ${label}, expected=${value}, actual=${actual}`);
+        console.log(`[DEBUG] repairMedRevenueAetnaUmrPatientFields: refilling ${label}`);
         await fillVerifiedText(page, selector, value, label, date);
       }
     }
@@ -2232,13 +2243,12 @@ async function verifyMedRevenueMedicarePatientFields(
     firstName: await page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().inputValue().catch(() => ""),
     dateOfBirth: await page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().inputValue().catch(() => ""),
   };
-  console.log(`[DEBUG] verifyMedRevenueMedicarePatientFields: expected=${JSON.stringify(expected)}, actual=${JSON.stringify(actual)}`);
   const missing: string[] = [];
-  if (actual.memberId.trim() !== expected.memberId.trim()) missing.push(`memberId=${actual.memberId || "blank"}`);
-  if (actual.lastName.trim() !== expected.lastName.trim()) missing.push(`lastName=${actual.lastName || "blank"}`);
-  if (expected.firstName && actual.firstName.trim() !== expected.firstName.trim()) missing.push(`firstName=${actual.firstName || "blank"}`);
+  if (actual.memberId.trim() !== expected.memberId.trim()) missing.push("memberId");
+  if (actual.lastName.trim() !== expected.lastName.trim()) missing.push("lastName");
+  if (expected.firstName && actual.firstName.trim() !== expected.firstName.trim()) missing.push("firstName");
   if (expected.dateOfBirth && !waystarDatesMatch(actual.dateOfBirth, expected.dateOfBirth)) {
-    missing.push(`dateOfBirth=${actual.dateOfBirth || "blank"}`);
+    missing.push("dateOfBirth");
   }
   if (missing.length) {
     throw new Error(`MedRevenue Medicare patient fields were not present before submit. ${missing.join(", ")}.`);
@@ -2260,7 +2270,7 @@ async function verifySelectedServiceType(page: Page, serviceTypeCode: string): P
   console.log(`[DEBUG] verifySelectedServiceType: ${serviceTypeCode} verified`);
 }
 
-async function ensureSelectedServiceType(page: Page, serviceTypeCode: string): Promise<void> {
+export async function ensureSelectedServiceType(page: Page, serviceTypeCode: string): Promise<void> {
   console.log(`[DEBUG] ensureSelectedServiceType: ${serviceTypeCode} started`);
   try {
     await verifySelectedServiceType(page, serviceTypeCode);
@@ -2268,7 +2278,7 @@ async function ensureSelectedServiceType(page: Page, serviceTypeCode: string): P
   } catch {
     console.log(`[DEBUG] ensureSelectedServiceType: ${serviceTypeCode} not selected, re-selecting`);
     await waitForBlockingOverlaysToClear(page, 30000);
-    await selectServiceTypeByValue(page, serviceTypeCode);
+    await selectServiceType(page, serviceTypeCode);
     await verifySelectedServiceType(page, serviceTypeCode);
     console.log(`[DEBUG] ensureSelectedServiceType: ${serviceTypeCode} re-selected successfully`);
   }
@@ -2291,13 +2301,12 @@ async function verifyInquiryFieldsBeforeSubmit(
 ): Promise<void> {
   console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit started, retryCount=${retryCount}`);
   const snapshot = await readInquirySnapshot(page);
-  console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit snapshot:`, snapshot);
   const missing: string[] = [];
 
   if (!findWaystarServiceTypeOption([
     { value: snapshot.serviceTypeValue, label: snapshot.serviceTypeLabel },
   ], expected.serviceTypeCode)) {
-    missing.push(`serviceType=${snapshot.serviceTypeLabel || snapshot.serviceTypeValue || "blank"}`);
+    missing.push("serviceType");
   }
   // Only validate patientLookup if the dropdown is actually visible on the page
   const patientLookupVisible = await page.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first().isVisible().catch(() => false);
@@ -2305,19 +2314,19 @@ async function verifyInquiryFieldsBeforeSubmit(
   if (patientLookupVisible && (expected.patientLookupCode || expected.requireSubscriberLookup) && !findWaystarPatientLookupOption([
     { value: snapshot.patientLookupValue, label: snapshot.patientLookupLabel },
   ], expected.patientLookupCode ?? "10")) {
-    missing.push(`patientLookup=${snapshot.patientLookupLabel || snapshot.patientLookupValue || "blank"}`);
+    missing.push("patientLookup");
   }
   if (snapshot.memberId.trim() !== expected.memberId.trim()) {
-    missing.push(`memberId=${snapshot.memberId || "blank"}`);
+    missing.push("memberId");
   }
   if (snapshot.lastName.trim() !== expected.lastName.trim()) {
-    missing.push(`lastName=${snapshot.lastName || "blank"}`);
+    missing.push("lastName");
   }
   if (!expected.skipFirstName && snapshot.firstName.trim() !== expected.firstName.trim()) {
-    missing.push(`firstName=${snapshot.firstName || "blank"}`);
+    missing.push("firstName");
   }
   if (!expected.skipDateOfBirth && !waystarDatesMatch(snapshot.dateOfBirth, expected.dateOfBirth)) {
-    missing.push(`dateOfBirth=${snapshot.dateOfBirth || "blank"}`);
+    missing.push("dateOfBirth");
   }
 
   if (missing.length > 0 && retryCount === 0) {
@@ -2442,7 +2451,6 @@ export async function fillPlanDatesFromDateOfService(
   console.log("[DEBUG] fillPlanDatesFromDateOfService started");
   const planDate = normalizeWaystarDate(dateOfService);
   if (!planDate) throw new Error("DOS is missing for this row. Cannot submit Waystar eligibility using the default Plan Date.");
-  console.log(`[DEBUG] fillPlanDatesFromDateOfService: planDate=${planDate}`);
   const fromSelector = projectConfig.selectorFallbacks?.planDateFrom ?? "#txtPlanFrom";
   const toSelector = projectConfig.selectorFallbacks?.planDateTo ?? "#txtPlanTo";
   if (projectConfig.typePlanDate) {
@@ -2496,7 +2504,6 @@ export async function fillPlanDatesFromDateOfService(
     await page.waitForTimeout(150);
     const actualFrom = await fromInput.inputValue().catch(() => "");
     const actualTo = hasToInput ? await toInput.inputValue().catch(() => "") : "";
-    console.log(`[DEBUG] fillPlanDatesFromDateOfService: actualFrom=${actualFrom}, actualTo=${actualTo}`);
     if (waystarDatesMatch(actualFrom, planDate) && (!hasToInput || waystarDatesMatch(actualTo, planDate))) {
       console.log("[DEBUG] fillPlanDatesFromDateOfService passed");
       return;
@@ -2521,13 +2528,12 @@ export async function fillPlanDatesFromDateOfService(
     : hasToInput;
   const actualFrom = await fromInput.inputValue().catch(() => "");
   const actualTo = finalHasToInput ? await toInput.inputValue().catch(() => "") : "";
-  console.log(`[DEBUG] fillPlanDatesFromDateOfService: final actualFrom=${actualFrom}, actualTo=${actualTo}`);
   if (waystarDatesMatch(actualFrom, planDate) && (!finalHasToInput || waystarDatesMatch(actualTo, planDate))) {
     console.log("[DEBUG] fillPlanDatesFromDateOfService passed (final check)");
     return;
   }
   throw new Error(
-    `MedRevenue Plan Date(s) did not retain the input DOS ${planDate}. From=${actualFrom || "blank"}, To=${finalHasToInput ? actualTo || "blank" : "not shown"}.`,
+    "MedRevenue Plan Date(s) did not retain the input DOS. Inquiry was not submitted.",
   );
 }
 
