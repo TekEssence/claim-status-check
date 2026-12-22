@@ -1,8 +1,10 @@
 import { createRequire } from "node:module";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Page } from "playwright-core";
+import { waitForScrapeJobInput } from "@/backend/src/jobs/job-store";
 import type { ScraperContext } from "../../types";
 import { launchAvailityBrowser } from "./browser";
 import { isRunnableAvailityPayerName, parseAvailityInput, readAvailityPayerMapping, unsupportedAvailityPayerMessage } from "./input";
@@ -14,7 +16,7 @@ import type { AvailityAuditRow, AvailityErrorRow, AvailityInputRow, AvailityOutp
 
 const require = createRequire(import.meta.url);
 const { submitLogin } = require("./pages/login.page.js");
-const { handleMfa } = require("./pages/mfa.page.js");
+const { handleManualMfa, handleMfa } = require("./pages/mfa.page.js");
 const { acceptCookiesIfPresent, getClaimStatusFrame, logoutIfPresent, openClaimStatus } = require("./pages/navigation.page.js");
 const { normalizeStateKey, selectPayer, selectState } = require("./pages/claim-status-member.page.js");
 const { validateRow } = require("./services/row-validator.js");
@@ -422,7 +424,40 @@ async function loginToAvaility(page: Page, input: Awaited<ReturnType<typeof pars
   await page.goto(input.credentials.loginUrl, { waitUntil: "domcontentloaded" });
   await page.waitForLoadState("networkidle").catch(() => {});
   await submitLogin(page, input.credentials.username, input.credentials.password);
-  await handleMfa(page, input.credentials.totpSecret, 2, 0, 20, getMfaConfigForProject(input.projectId));
+
+  // Use manual MFA only for medrevenu project; automatic MFA for all other projects
+  const isMedRevenuProject = input.projectId === "medrevenu";
+  
+  if (isMedRevenuProject) {
+    // Manual MFA - wait for user to enter OTP code
+    await handleManualMfa(
+      page,
+      async (attempt: number, maxAttempts: number) => {
+        const inputName = `availity_otp_${crypto.randomUUID()}`;
+        await context.emit({
+          type: "otp_request",
+          inputName,
+          label: "Availity OTP",
+          message: attempt > 1
+            ? `Previous code was rejected. Enter the new verification code to continue Availity login (attempt ${attempt} of ${maxAttempts}).`
+            : "Enter the verification code to continue Availity login.",
+          timeoutMs: 10 * 60 * 1000,
+        });
+        return waitForScrapeJobInput(context.jobId, inputName, 10 * 60 * 1000);
+      },
+      2,
+    );
+  } else {
+    // Automatic MFA - generate and enter OTP code automatically
+    await handleMfa(
+      page,
+      input.credentials.totpSecret,
+      3, // maxAttempts
+      0, // totpTimeOffsetSeconds
+      20, // totpMinValidSeconds
+      {}, // mfaConfig
+    );
+  }
 
   if (input.credentials.successUrlFragment) {
     await page.waitForURL(`**${input.credentials.successUrlFragment}**`, { timeout: 30000 }).catch(() => {});
@@ -481,17 +516,29 @@ async function processValidRow(
   }
 
   const portalState = selections.state;
-  // Skip state selection - state is already set from input/selection rules
-  // if (portalState && automationState.selectedState !== normalizeStateKey(portalState)) {
-  //   const stateChanged = await selectState(page, portalState);
-  //   automationState.selectedState = normalizeStateKey(portalState);
-  //   if (stateChanged) {
-  //     automationState.selectedOrganization = "";
-  //     automationState.selectedPayer = "";
-  //     automationState.claimStatusOpened = false;
-  //     await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
-  //   }
-  // }
+  // Skip state selection if the state is Virginia (already selected per claim data)
+  const normalizedPortalState = normalizeStateKey(portalState);
+  const skipStateCheck = portalState && portalState.toUpperCase().includes("VIRGINIA");
+  if (portalState && !skipStateCheck) {
+    // Check if state is already selected in the portal, or if automation state already matches
+    const shouldSelectState = automationState.selectedState !== normalizedPortalState;
+    if (shouldSelectState) {
+      const stateChanged = await selectState(page, portalState);
+      automationState.selectedState = normalizedPortalState;
+      if (stateChanged) {
+        automationState.selectedOrganization = "";
+        automationState.selectedPayer = "";
+        automationState.claimStatusOpened = false;
+        await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
+      }
+    } else {
+      // State is already selected in portal, just update the automation state
+      automationState.selectedState = normalizedPortalState;
+    }
+  } else if (portalState && skipStateCheck) {
+    // State is Virginia - just update automation state without checking portal
+    automationState.selectedState = normalizedPortalState;
+  }
 
   if (!automationState.claimStatusOpened) {
     await openClaimStatus(page, { forceOpen: true });
