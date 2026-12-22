@@ -1,8 +1,75 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import test from "node:test";
+import { chromium } from "playwright";
 import type { Page } from "playwright-core";
-import { handleOptionalProfileUpdate, isWaystarAdditionalAuthenticationPending } from "../portal";
+import { classifyWaystarLoginPage, fillWaystarVerificationAnswer, handleOptionalProfileUpdate, isWaystarAdditionalAuthenticationPending, submitPaymentEobAdditionalAuthentication } from "../portal";
 import { WAYSTAR_SELECTORS } from "../selectors";
+
+const executablePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, chromium.executablePath(),
+  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"].find((path) => path && existsSync(path));
+
+test("verification answer is entered without surrounding or invisible spaces", { skip: !executablePath }, async () => {
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<input type="text">');
+    await fillWaystarVerificationAnswer(page, " \u200BSampleAnswer\uFEFF ");
+    assert.equal(await page.locator("input").inputValue(), "SampleAnswer");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("classifies hosted login interstitials without returning page contents", { skip: !executablePath }, async () => {
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent("<main>Verify you are human</main>");
+    assert.equal(await classifyWaystarLoginPage(page), "browser-challenge");
+    await page.setContent("<main>Access denied</main>");
+    assert.equal(await classifyWaystarLoginPage(page), "access-denied");
+    await page.setContent('<input id="loginName">');
+    assert.equal(await classifyWaystarLoginPage(page), "login-form");
+    await page.setContent('<button id="btnVerify">Verify</button>');
+    assert.equal(await classifyWaystarLoginPage(page), "additional-authentication");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Verify waits for the authenticated page", { skip: !executablePath }, async () => {
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<input type="text" value="sample"><button id="btnVerify">Verify</button>
+      <script>document.querySelector('#btnVerify').onclick = () => {
+        setTimeout(() => document.querySelector('input').remove(), 300);
+      };</script>`);
+    await submitPaymentEobAdditionalAuthentication(page, page.locator("#btnVerify"));
+    assert.equal(await page.locator("input").count(), 0);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Verify reports a portal rejection without exposing its text", { skip: !executablePath }, async () => {
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<input type="text" value="sample"><button id="btnVerify">Verify</button>
+      <div role="alert" hidden>Sample rejection detail</div>
+      <script>document.querySelector('#btnVerify').onclick = () => {
+        document.querySelector('[role=alert]').hidden = false;
+      };</script>`);
+    await assert.rejects(
+      submitPaymentEobAdditionalAuthentication(page, page.locator("#btnVerify")),
+      /^Error: Waystar rejected the configured verification answer\.$/,
+    );
+  } finally {
+    await browser.close();
+  }
+});
 
 function pageWithVisibleSelectors(...visible: string[]): Page {
   return {

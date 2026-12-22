@@ -11,4 +11,12 @@ test("Waystar diagnostics omit patient values", () => {
     safeWaystarDiagnostic("Unexpected portal response for patient Jane Example, DOB 01/02/1980"),
     "Waystar eligibility step failed.",
   );
+  assert.equal(
+    safeWaystarDiagnostic("Waystar rejected the configured verification answer."),
+    "Waystar rejected the configured verification answer.",
+  );
+  assert.equal(
+    safeWaystarDiagnostic("Waystar Verify action received no response after submission attempts."),
+    "Waystar Verify action received no response.",
+  );
 });
