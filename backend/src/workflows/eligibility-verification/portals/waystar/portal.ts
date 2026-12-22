@@ -1449,8 +1449,9 @@ async function handleAdditionalAuthentication(
   }
 
   const trustDevice = page.locator(WAYSTAR_SELECTORS.additionalAuth.trustDevice).first();
-  if (await trustDevice.isVisible().catch(() => false)) {
-    await trustDevice.check().catch(() => {});
+  if (await trustDevice.isVisible().catch(() => false) && await trustDevice.isChecked().catch(() => false)) {
+    await trustDevice.uncheck({ force: true });
+    if (await trustDevice.isChecked()) throw new Error("Waystar Trust this device option remained selected.");
   }
 
   await fillWaystarVerificationAnswer(page, answer);
@@ -1503,7 +1504,9 @@ export async function submitPaymentEobAdditionalAuthentication(page: Page, verif
 
   const hasVisibleError = async (): Promise<boolean> => {
     const errors = await page.locator(errorSelector).allTextContents().catch(() => []);
-    return errors.some((value) => value.trim().length > 0);
+    if (errors.some((value) => value.trim().length > 0)) return true;
+    return page.getByText(/error validating answer|invalid (security |verification )?answer|incorrect (security |verification )?answer/i)
+      .first().isVisible().catch(() => false);
   };
 
   const waitForOutcome = async (timeout: number): Promise<"completed" | "rejected" | "no-response"> => {
@@ -1531,7 +1534,7 @@ export async function submitPaymentEobAdditionalAuthentication(page: Page, verif
     outcome = await waitForOutcome(30000);
   }
   if (outcome === "completed") return;
-  if (outcome === "rejected") throw new Error("Waystar rejected the configured verification answer.");
+  if (outcome === "rejected") throw new Error("Waystar displayed an answer validation error.");
   throw new Error("Waystar Verify action received no response after submission attempts.");
 }
 

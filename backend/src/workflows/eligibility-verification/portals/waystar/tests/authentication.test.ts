@@ -64,8 +64,28 @@ test("Verify reports a portal rejection without exposing its text", { skip: !exe
       };</script>`);
     await assert.rejects(
       submitPaymentEobAdditionalAuthentication(page, page.locator("#btnVerify")),
-      /^Error: Waystar rejected the configured verification answer\.$/,
+      /^Error: Waystar displayed an answer validation error\.$/,
     );
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Verify detects Waystar's inline answer error and does not submit again", { skip: !executablePath }, async () => {
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<input type="text" value="sample"><button id="btnVerify">Verify</button>
+      <span hidden>Error validating answer.</span>
+      <script>window.submitCount = 0; document.querySelector('#btnVerify').onclick = () => {
+        window.submitCount += 1;
+        document.querySelector('span').hidden = false;
+      };</script>`);
+    await assert.rejects(
+      submitPaymentEobAdditionalAuthentication(page, page.locator("#btnVerify")),
+      /^Error: Waystar displayed an answer validation error\.$/,
+    );
+    assert.equal(await page.evaluate(() => (window as typeof window & { submitCount: number }).submitCount), 1);
   } finally {
     await browser.close();
   }

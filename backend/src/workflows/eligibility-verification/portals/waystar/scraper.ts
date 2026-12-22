@@ -802,7 +802,9 @@ export function safeWaystarDiagnostic(message: string): string {
   if (normalized.includes("home opened but eligibility navigation")) return "Waystar home opened but Eligibility navigation was unavailable.";
   if (normalized.includes("opened an unrecognized page")) return "Waystar opened an unrecognized page after login.";
   if (normalized.includes("additional authentication question is not configured")) return "Waystar security question has no configured answer.";
+  if (normalized.includes("trust this device option remained selected")) return "Waystar Trust this device option could not be cleared.";
   if (normalized.includes("rejected the configured verification answer")) return "Waystar rejected the configured verification answer.";
+  if (normalized.includes("displayed an answer validation error")) return "Waystar displayed an answer validation error.";
   if (normalized.includes("verify action received no response")) return "Waystar Verify action received no response.";
   if (normalized.includes("verify action did not become enabled")) return "Waystar Verify action did not become enabled.";
   if (normalized.includes("#btnverify") || normalized.includes("#verifybutton")) return "Waystar Verify button was unavailable.";
