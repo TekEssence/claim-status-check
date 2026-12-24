@@ -40,6 +40,16 @@ export const medRevenueWaystarConfig: WaystarProjectConfig = {
     insuranceNameAliases: ["Blue Cross", "Blue Cross California", "Blue Cross of California"],
     preferInsuranceName: true,
     memberIdStartsWithAlphabetic: true,
+  },{
+  payerId: "blue-care-hmo",
+  insuranceNameAliases: [
+    "BlueCare HMO",
+    "Blue Care HMO",
+    "BlueCare",
+    "Florida Blue Medicare",
+    "Florida Blue Medicare FBM01",
+  ],
+  preferInsuranceName: true,
   }],
   payers: {
     "cigna-open-access-plus": {
@@ -161,6 +171,21 @@ export const medRevenueWaystarConfig: WaystarProjectConfig = {
       planDateToOptional: true,
       responsePlanDateSectionTitle: "Health Benefit Plan Coverage",
       extractSecondaryCoverage: true,
+      fillDateOfBirth: true,
+      serviceTypeDirectValue: "30",
+      selectorFallbacks: {
+        planDateFrom: "#txtPlanFrom",
+      },
+    },
+    "blue-care-hmo": {
+      restorePatientLookup: true,
+      portalPayerName: "Florida Blue Medicare (FBM01)",
+      payerSearchText: "Florida Blue Medicare",
+      fillPlanDatesBeforeServiceType: true,
+      requireExactPayerSuggestionCommit: true,
+      skipProviderHandling: true,
+      useDateOfServiceForPlanDates: true,
+      planDateToOptional: true,
       fillDateOfBirth: true,
       serviceTypeDirectValue: "30",
       selectorFallbacks: {

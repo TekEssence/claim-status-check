@@ -15,24 +15,30 @@ export const unitedHealthcareAllStatesPayer: WaystarPayerHandler = {
     "uhc aarp mcr complete focus hmo",
     "united healthcare",
     "uhc all states",
-    "surest",
-    "surest uhc",
-    "surest (uhc)",
   ],
   credentialProject: "FL2",
   requiredFields: ["memberId", "patientFirstName", "patientLastName", "dateOfBirth"],
   parseResult(payload, row) {
     const result = parseWaystarEligibilityResult(payload, row, "united-healthcare-all-states");
     const coverage = (result.metadata?.subscriberCoverageInformation ?? {}) as {
+      planDate?: unknown;
       planBeginDate?: unknown;
       planEndDate?: unknown;
     };
+    const healthCoverage = (result.metadata?.healthBenefitPlanCoverage ?? {}) as {
+      eligibilityBeginDate?: unknown;
+    };
     const dateRange = splitWaystarCoverageDateRange(coverage.planBeginDate);
+    const effectiveDate =
+      asText(healthCoverage.eligibilityBeginDate) ??
+      (asText(coverage.planDate) ? result.effectiveDate : undefined) ??
+      dateRange.effectiveDate ??
+      result.effectiveDate;
     return {
       rowIndex: result.rowIndex,
       payerId: result.payerId,
       coverageStatus: result.coverageStatus,
-      effectiveDate: dateRange.effectiveDate,
+      effectiveDate,
       terminationDate: asText(coverage.planEndDate) ?? dateRange.endDate ?? result.terminationDate,
       otherInsurance: result.otherInsurance,
       otherInsuranceEffectiveDate: result.otherInsuranceEffectiveDate,

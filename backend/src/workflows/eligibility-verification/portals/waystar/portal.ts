@@ -1,4 +1,4 @@
-import type { BrowserContext, Locator, Page } from "playwright-core";
+import type { BrowserContext, Frame, Locator, Page } from "playwright-core";
 import { WAYSTAR_SELECTORS } from "./selectors";
 import type { WaystarCredentials, WaystarSecurityQuestion } from "./credentials";
 import type { EligibilityInputRow } from "../../types";
@@ -7,6 +7,20 @@ import { extractWaystarResponseDates } from "./payers/response-dates";
 import { extractMedRevenueUhcOtherCoverage } from "./payers/united-healthcare-all-states/medrevenue-other-coverage";
 import { installBrowserEvalHelpers } from "@/backend/src/core/playwright-browser-eval-helpers";
 import type { WaystarPayerProjectConfig } from "./config/projects";
+import {
+  activeInquiryFrame,
+  activeResponseFrame,
+  clearResponseFrame,
+  describeFrame,
+  describePageFrames,
+  findInquiryFrame,
+  findResponseFrame,
+  logWaystarFrameDiagnostics,
+  rememberInquiryFrame,
+  rememberResponseFrame,
+} from "./frame-discovery";
+
+export const WAYSTAR_PAYER_RESPONSE_TIMEOUT_MS = 40000;
 
 export type WaystarBenefitEntry = {
   type?: string;
@@ -66,6 +80,7 @@ export type WaystarInquiryPayload = {
   };
   professionalOffice?: WaystarBenefitSection[];
   fullPayerResponse?: {
+    payerResponse?: unknown;
     subscriberInformation?: unknown;
     subscriberCoverageInformation?: unknown;
     otherCoverageInformation?: unknown;
@@ -92,6 +107,14 @@ const reminderAutoDismissPages = new WeakSet<Page>();
 export type WaystarLoginOptions = {
   robustAdditionalAuthentication?: boolean;
 };
+
+function inquiryRoot(page: Page): Page | Frame {
+  return activeInquiryFrame(page) ?? page;
+}
+
+function inquiryLocator(page: Page, selector: string): Locator {
+  return inquiryRoot(page).locator(selector);
+}
 
 export async function loginToWaystar(page: Page, credentials: WaystarCredentials, options: WaystarLoginOptions = {}): Promise<void> {
   await enableReminderAutoDismiss(page);
@@ -271,32 +294,70 @@ export function isWaystarAbortedNavigationError(error: unknown): boolean {
 }
 
 export async function openEligibilityInquiry(page: Page): Promise<Page> {
-  // Pendo can inject its promotion after login has completed. Re-run the
-  // immediate dismissal immediately before clicking the control it obscures.
+  // Pendo can inject its promotion after login has completed. Dismiss it
+  // immediately before opening or reusing the eligibility inquiry.
   await enableReminderAutoDismiss(page);
   await dismissWaystarReminder(page);
-  const pendoBackdrop = page.locator("#pendo-base:visible, ._pendo-backdrop:visible").first();
-  if (await pendoBackdrop.isVisible().catch(() => false)) {
-    await pendoBackdrop.waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
-  }
-  const pendoStillBlocking = await pendoBackdrop.isVisible().catch(() => false);
 
-  const existingInquiryPage = page.context().pages().find((candidate) =>
-    candidate !== page && !candidate.isClosed() && candidate.url().includes("eligibility.zirmed.com/DDE"),
-  );
+  const pendoBackdrop = page
+    .locator("#pendo-base:visible, ._pendo-backdrop:visible")
+    .first();
+
+  if (await pendoBackdrop.isVisible().catch(() => false)) {
+    await pendoBackdrop
+      .waitFor({ state: "hidden", timeout: 5000 })
+      .catch(() => {});
+  }
+
+  const pendoStillBlocking = await pendoBackdrop
+    .isVisible()
+    .catch(() => false);
+
+  // Waystar can leave the inquiry in a DDE popup or on a Response page.
+  // Search all open tabs/popups, not just URLs containing /DDE.
+  const existingInquiryPage = page.context().pages().find((candidate) => {
+    if (candidate === page || candidate.isClosed()) {
+      return false;
+    }
+
+    return /eligibility\.zirmed\.com\/(?:DDE(?:\/|$)|Response\/)/i.test(
+      candidate.url(),
+    );
+  });
+
   if (existingInquiryPage) {
+    console.log(
+      "[DEBUG] Existing Waystar inquiry/response page detected:",
+      existingInquiryPage.url(),
+    );
+
     await enableCardSwipeAutoClose(existingInquiryPage);
     await existingInquiryPage.bringToFront().catch(() => {});
     await recoverStaleInquiryOverlay(existingInquiryPage);
-    const changeInquiry = existingInquiryPage.locator(
+    await rememberInquiryFrame(existingInquiryPage);
+
+    // Prefer the established Change Inquiry Details navigation when present.
+    const changeInquiry = inquiryLocator(
+      existingInquiryPage,
       WAYSTAR_SELECTORS.inquiry.changeInquiryDetails,
     ).first();
+
     if (await changeInquiry.isVisible().catch(() => false)) {
+      console.log("[DEBUG] Change Inquiry Details control detected.");
       await humanPause(existingInquiryPage, 1200, 2000);
-      const editUrl = await changeInquiry.getAttribute("onclick").then((script) => {
-        const relativeUrl = script?.match(/OpenDDE\(\s*['"]([^'"]+)['"]/)?.[1];
-        return relativeUrl ? new URL(relativeUrl, existingInquiryPage.url()).toString() : null;
-      }).catch(() => null);
+
+      const editUrl = await changeInquiry
+        .getAttribute("onclick")
+        .then((script) => {
+          const relativeUrl = script?.match(
+            /OpenDDE\(\s*['\"]([^'\"]+)['\"]/,
+          )?.[1];
+
+          return relativeUrl
+            ? new URL(relativeUrl, existingInquiryPage.url()).toString()
+            : null;
+        })
+        .catch(() => null);
 
       if (editUrl) {
         await existingInquiryPage.goto(editUrl, {
@@ -305,50 +366,218 @@ export async function openEligibilityInquiry(page: Page): Promise<Page> {
         });
       } else {
         await changeInquiry.click();
-        await existingInquiryPage.waitForLoadState("domcontentloaded").catch(() => {});
+        await existingInquiryPage
+          .waitForLoadState("domcontentloaded")
+          .catch(() => {});
       }
 
       await existingInquiryPage.bringToFront().catch(() => {});
       await waitForInquiryControls(existingInquiryPage);
       await humanPause(existingInquiryPage, 1000, 1800);
+      console.log("[DEBUG] Inquiry form reopened through Change Inquiry Details.");
       return existingInquiryPage;
     }
 
+    // If the inquiry form is already visible, reuse it without navigating.
+    const payerInput = inquiryLocator(
+      existingInquiryPage,
+      WAYSTAR_SELECTORS.inquiry.payerInput,
+    ).first();
+    const payerSelect = inquiryLocator(
+      existingInquiryPage,
+      WAYSTAR_SELECTORS.inquiry.payerSelect,
+    ).first();
+
+    const payerInputVisible = await payerInput.isVisible().catch(() => false);
+    const payerSelectVisible = await payerSelect.isVisible().catch(() => false);
+
+    if (payerInputVisible || payerSelectVisible) {
+      console.log("[DEBUG] Existing inquiry form is already visible; reusing it.");
+      await existingInquiryPage.bringToFront().catch(() => {});
+      await waitForInquiryControls(existingInquiryPage);
+      return existingInquiryPage;
+    }
+
+    // A response page may expose New Inquiry instead of Change Inquiry Details.
+    const existingInquiryRoot = inquiryRoot(existingInquiryPage);
+    const newInquiryButton = existingInquiryRoot
+      .getByRole("button", { name: /^New Inquiry$/i })
+      .first();
+    const newInquiryLink = existingInquiryRoot
+      .getByRole("link", { name: /^New Inquiry$/i })
+      .first();
+    const newInquiryText = existingInquiryRoot
+      .getByText("New Inquiry", { exact: true })
+      .first();
+
+    console.log("[DEBUG] Checking New Inquiry control on response page.");
+
+    if (await newInquiryButton.isVisible().catch(() => false)) {
+      await newInquiryButton.click();
+    } else if (await newInquiryLink.isVisible().catch(() => false)) {
+      await newInquiryLink.click();
+    } else if (await newInquiryText.isVisible().catch(() => false)) {
+      await newInquiryText.click();
+    } else {
+      throw new Error(
+        `Waystar page has no Change Inquiry Details, New Inquiry, or visible payer controls. Current URL: ${existingInquiryPage.url()}`,
+      );
+    }
+
+    await existingInquiryPage
+      .waitForLoadState("domcontentloaded")
+      .catch(() => {});
+    await existingInquiryPage.bringToFront().catch(() => {});
     await waitForInquiryControls(existingInquiryPage);
+    await humanPause(existingInquiryPage, 1000, 1800);
+
+    console.log("[DEBUG] New Inquiry form is ready.");
     return existingInquiryPage;
   }
 
+  // No reusable DDE/Response popup was found. Open a new inquiry window.
   let lastError: unknown;
+
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const popupPromise = page.context().waitForEvent("page", { timeout: 15000 }).catch(() => null);
-    const eligibilityButton = page.locator(WAYSTAR_SELECTORS.navigation.eligibility).first();
-    if (pendoStillBlocking) {
-      // A forced pointer click still lands on Pendo's backdrop. Activating the
-      // real input through the DOM invokes Waystar's onclick handler directly.
-      await eligibilityButton.evaluate((element: HTMLInputElement) => element.click());
-    } else {
-      await eligibilityButton.click();
+    if (/login\.zirmed\.com/i.test(page.url())) {
+      throw new Error("Waystar session expired and redirected to login (login.zirmed.com).");
     }
-    const popup = await popupPromise;
-    if (!popup) {
-      lastError = new Error(`Waystar did not open the DDE inquiry window on attempt ${attempt}.`);
+    console.log(
+      `[DEBUG] Opening new Waystar eligibility inquiry. Attempt ${attempt}/2`,
+    );
+
+    const pagesBeforeClick = new Set(page.context().pages());
+    const eligibilityButton = page
+      .locator(WAYSTAR_SELECTORS.navigation.eligibility)
+      .first();
+
+    const btnVisible = await eligibilityButton.isVisible().catch(() => false);
+    const btnEnabled = await eligibilityButton.isEnabled().catch(() => false);
+    const contextPages = page.context().pages();
+    const contextUrls = contextPages.map((p, i) => `p${i}:${p.isClosed() ? "closed" : p.url()}${p === page ? "(active)" : ""}`).join(",");
+    const isDashboard = /\/Dashboard/i.test(page.url());
+    const isLogin = /login\.zirmed\.com/i.test(page.url());
+    const loginInBackground = contextPages.some((p) => p !== page && !p.isClosed() && /login\.zirmed\.com/i.test(p.url()));
+    console.log(
+      `[DIAG][openEligibilityInquiry] attempt=${attempt} pre-click url=${page.url()} isDashboard=${isDashboard} isLogin=${isLogin} loginInBackground=${loginInBackground} pages=${pagesBeforeClick.size} contextUrls=[${contextUrls}] btnVisible=${btnVisible} btnEnabled=${btnEnabled} pendoStillBlocking=${pendoStillBlocking}`,
+    );
+
+    try {
+      if (pendoStillBlocking) {
+        // Trigger Waystar's own click handler if Pendo still intercepts the click.
+        await eligibilityButton.evaluate(
+          (element: HTMLInputElement) => element.click(),
+        );
+      } else {
+        await eligibilityButton.click();
+      }
+      const newPages = page.context().pages().filter((p) => !pagesBeforeClick.has(p)).map((p) => p.isClosed() ? "closed" : p.url());
+      console.log(
+        `[DIAG][openEligibilityInquiry] attempt=${attempt} post-click url=${page.url()} pages=${page.context().pages().length} newPages=[${newPages.join(",") || "none"}]`,
+      );
+    } catch (error) {
+      console.log(
+        `[DIAG][openEligibilityInquiry] attempt=${attempt} click-error=${error instanceof Error ? error.message : String(error)}`,
+      );
+      lastError = error;
       continue;
     }
+
+    // Waystar can open the DDE form in a new popup or navigate the current
+    // tab. It can also open a blank/transitional popup before the real DDE
+    // document loads. Poll every relevant page and frame instead of assuming
+    // the first popup belongs to the inquiry.
+    const deadline = Date.now() + 30000;
+    let candidatePages: Page[] = [];
+    let inquiryPage: Page | null = null;
+    let lastDiagLogAt = 0;
+
+    while (Date.now() < deadline) {
+      if (!page.isClosed() && /login\.zirmed\.com/i.test(page.url())) {
+        throw new Error("Waystar session expired and redirected to login (login.zirmed.com).");
+      }
+      const mainFrameMatch = !page.isClosed() ? await findInquiryFrame(page) : null;
+      if (mainFrameMatch) {
+        console.log(
+          `[DIAG][openEligibilityInquiry] attempt=${attempt} main-page matched frame=${mainFrameMatch.name() || "(unnamed)"} url=${mainFrameMatch.url()}`,
+        );
+        inquiryPage = page;
+        break;
+      }
+
+      candidatePages = page.context().pages().filter((candidate) => {
+        if (candidate.isClosed() || candidate === page) return false;
+        return !pagesBeforeClick.has(candidate) ||
+          /eligibility\.zirmed\.com\/(?:DDE(?:\/|$)|Response\/)/i.test(candidate.url());
+      });
+
+      for (const candidate of candidatePages) {
+        const candidateFrameMatch = await findInquiryFrame(candidate);
+        if (candidateFrameMatch) {
+          console.log(
+            `[DIAG][openEligibilityInquiry] attempt=${attempt} candidate-page matched url=${candidate.url()} frame=${candidateFrameMatch.name() || "(unnamed)"} frameUrl=${candidateFrameMatch.url()}`,
+          );
+          inquiryPage = candidate;
+          break;
+        }
+      }
+      if (inquiryPage) break;
+
+      if (Date.now() - lastDiagLogAt >= 5000) {
+        lastDiagLogAt = Date.now();
+        const allPages = page.context().pages().map((p, idx) => {
+          if (p.isClosed()) return `p${idx}:closed`;
+          const frames = p.frames().map((f) => `${f.name() || "(unnamed)"}@${f.url()}`).join(",");
+          return `p${idx}:url=${p.url()} frames(${p.frames().length})=[${frames}]`;
+        });
+        console.log(
+          `[DIAG][openEligibilityInquiry] attempt=${attempt} polling pages=${allPages.length} candidatePages=${candidatePages.length} details=${allPages.join(" | ")}`,
+        );
+      }
+
+      await page.waitForTimeout(250);
+    }
+
+    if (!inquiryPage) {
+      const pageDetails = page.context().pages()
+        .filter((candidate) => !candidate.isClosed())
+        .map((candidate) => `${candidate.url() || "about:blank"} (${describePageFrames(candidate)})`)
+        .join(" || ");
+      lastError = new Error(
+        `Waystar did not expose the DDE payer search control on attempt ${attempt}. ` +
+        `Pages checked: ${pageDetails || "none"}.`,
+      );
+      await Promise.all(candidatePages.map((candidate) => candidate.close().catch(() => {})));
+      continue;
+    }
+
     try {
-      await enableCardSwipeAutoClose(popup);
-      await popup.waitForLoadState("domcontentloaded").catch(() => {});
-      await popup.bringToFront().catch(() => {});
-      await waitForInquiryControls(popup);
-      return popup;
+      await enableCardSwipeAutoClose(inquiryPage);
+      await inquiryPage.waitForLoadState("domcontentloaded").catch(() => {});
+      await inquiryPage.bringToFront().catch(() => {});
+      await waitForInquiryControls(inquiryPage);
+
+      console.log(
+        "[DEBUG] New DDE inquiry window is ready:",
+        inquiryPage.url(),
+      );
+      return inquiryPage;
     } catch (error) {
       lastError = error;
-      await popup.close().catch(() => {});
+      if (inquiryPage !== page) await inquiryPage.close().catch(() => {});
     }
   }
-  throw new Error(`Waystar could not open a usable DDE inquiry window after two attempts. ${lastError instanceof Error ? lastError.message : "Unknown DDE window error."}`);
+
+  throw new Error(
+    `Waystar could not open a usable DDE inquiry window after two attempts. ${
+      lastError instanceof Error
+        ? lastError.message
+        : "Unknown DDE window error."
+    }`,
+  );
 }
 
-function buildWaystarPageExpression<TArg, TResult>(
+export function buildWaystarPageExpression<TArg, TResult>(
   callback: (arg: TArg) => TResult,
   arg: TArg,
 ): string {
@@ -360,9 +589,63 @@ async function evaluateWaystarPage<TArg, TResult>(
   page: Page,
   callback: (arg: TArg) => TResult,
   arg: TArg,
+  rootOverride?: Page | Frame,
 ): Promise<TResult> {
+  console.log("[DEBUG] evaluateWaystarPage: before installBrowserEvalHelpers");
+
   await installBrowserEvalHelpers(page);
-  return page.evaluate(buildWaystarPageExpression(callback, arg)) as Promise<TResult>;
+
+  const target = rootOverride ?? activeInquiryFrame(page) ?? page;
+  console.log(
+    "[DEBUG] evaluateWaystarPage: evaluating on",
+    target === page ? "main page" : `frame url="${target.url() || "about:blank"}"`,
+  );
+
+  const result = await target.evaluate(
+    buildWaystarPageExpression(callback, arg),
+  ) as TResult;
+
+  console.log("[DEBUG] evaluateWaystarPage: page.evaluate completed");
+
+  return result;
+}
+
+async function resolveWaystarResponseRoot(page: Page): Promise<Page | Frame> {
+  const remembered = activeResponseFrame(page);
+  if (remembered) return remembered;
+
+  const discovered = await findResponseFrame(page);
+  if (discovered) {
+    await rememberResponseFrame(page, discovered);
+    return discovered;
+  }
+
+  return activeInquiryFrame(page) ?? page;
+}
+
+function describeWaystarRoot(root: Page | Frame): string {
+  return "mainFrame" in root ? "main page" : `frame name="${root.name()}" url="${root.url() || "about:blank"}"`;
+}
+
+function waystarPayloadHasEligibilityData(payload: WaystarInquiryPayload): boolean {
+  const full = payload.fullPayerResponse;
+  const hasFullResponse = Boolean(full && (
+    full.sections ||
+    full.subscriberInformation ||
+    full.subscriberCoverageInformation ||
+    full.otherCoverageInformation ||
+    full.payerResponse
+  ));
+  return Boolean(
+    payload.overallStatus?.trim() ||
+    payload.sectionStatuses?.length ||
+    payload.subscriberInformation ||
+    payload.patientInformation ||
+    payload.subscriberCoverageInformation ||
+    payload.healthBenefitPlanCoverage ||
+    payload.professionalOffice?.length ||
+    hasFullResponse
+  );
 }
 
 async function enableCardSwipeAutoClose(page: Page): Promise<void> {
@@ -415,7 +698,22 @@ export async function submitWaystarInquiry(options: {
   row: EligibilityInputRow;
 }): Promise<WaystarInquiryPayload> {
   const { page, credentials, payerName, row } = options;
-  const inquiryPage = await openEligibilityInquiry(page);
+  let inquiryPage: Page;
+  try {
+    inquiryPage = await openEligibilityInquiry(page);
+  } catch (error) {
+    if (error instanceof WaystarSubscriberNotFoundError) {
+      return {
+        overallStatus: "Subscriber Not Found",
+        sectionStatuses: [],
+        subscriberCoverageInformation: {},
+        healthBenefitPlanCoverage: {},
+      };
+    }
+    throw error;
+  }
+  // A response from the previous row must never be reused for this row.
+  clearResponseFrame(inquiryPage);
   await humanPause(inquiryPage, 650, 1200);
   let expectedServiceType = resolveWaystarServiceTypeCode(
     options.serviceTypeCode,
@@ -449,11 +747,28 @@ export async function submitWaystarInquiry(options: {
     await fillPlanDatesFromDateOfService(inquiryPage, row.dateOfService || "", options.projectConfig);
     await humanPause(inquiryPage);
   }
-  const requireSubscriberLookup = options.projectConfig?.requireSubscriberLookup === true;
-  let expectedPatientLookupCode = options.patientLookupCode ?? (requireSubscriberLookup ? "10" : undefined);
+  const isBayCarePayer = isExactWaystarPayerMatch(
+    payerName,
+    "BayCare Plus Medicare Advantage (81079)",
+  );
+  const isAetnaMeritainPayer = isExactWaystarPayerMatch(
+    payerName,
+    "National General (Aetna/Meritain) (41124)",
+  );
+  // BayCare uses direct demographic fields rather than the Patient Lookup dropdown.
+  // Keep the existing lookup behavior unchanged for every other payer.
+  const requireSubscriberLookup =
+    !isBayCarePayer && options.projectConfig?.requireSubscriberLookup === true;
+  const memberIdAndDobOnly =
+    !isBayCarePayer && Boolean(options.projectConfig?.memberIdAndDobOnly);
+  const restorePatientLookup =
+    !isBayCarePayer && Boolean(options.projectConfig?.restorePatientLookup);
+  let expectedPatientLookupCode = isBayCarePayer
+    ? undefined
+    : options.patientLookupCode ?? (requireSubscriberLookup ? (isAetnaMeritainPayer ? "49" : "10") : undefined);
   const subscriberLookupNeedsFirstName = !requireSubscriberLookup || expectedPatientLookupCode !== "49";
   const subscriberLookupNeedsDateOfBirth = !requireSubscriberLookup || expectedPatientLookupCode !== "9";
-  if (!useMedRevenueMedicareFlow && !requireSubscriberLookup) {
+  if (!isBayCarePayer && !useMedRevenueMedicareFlow && !requireSubscriberLookup) {
     const patientLookup = inquiryPage.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first();
     if (await patientLookup.isVisible().catch(() => false)) {
       const hasLookupOption = await patientLookup.locator('option[value="10"]').count() > 0;
@@ -488,28 +803,43 @@ export async function submitWaystarInquiry(options: {
   await waitForBlockingOverlaysToClear(inquiryPage, 30000);
   await dismissWaystarDatePicker(inquiryPage);
   const fillPatientDetails = async () => {
-    if (options.projectConfig?.restorePatientLookup) {
-      await restoreMedRevenuePatientLookup(inquiryPage, Boolean(options.projectConfig.memberIdAndDobOnly));
+    if (restorePatientLookup) {
+      await restoreMedRevenuePatientLookup(inquiryPage, memberIdAndDobOnly);
     }
     if (requireSubscriberLookup) {
-      if (expectedPatientLookupCode === "10") {
-        await ensureWaystarSubscriberLookup(inquiryPage);
-      } else if (expectedPatientLookupCode) {
-        await selectPatientLookupOption(inquiryPage, expectedPatientLookupCode);
-        await waitForBlockingOverlaysToClear(inquiryPage, 30000);
+      const patientLookup = inquiryPage.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first();
+      const patientLookupVisible = await patientLookup.isVisible().catch(() => false);
+      if (patientLookupVisible) {
+        if (expectedPatientLookupCode === "10" || expectedPatientLookupCode === "49") {
+          await ensureWaystarSubscriberLookup(inquiryPage, expectedPatientLookupCode);
+        } else if (expectedPatientLookupCode) {
+          await selectPatientLookupOption(inquiryPage, expectedPatientLookupCode);
+          await waitForBlockingOverlaysToClear(inquiryPage, 30000);
+        }
       }
     }
     await fillVerifiedText(inquiryPage, WAYSTAR_SELECTORS.inquiry.memberId, expectedMemberId, "Member ID");
-    if (requireSubscriberLookup || !options.projectConfig?.memberIdAndDobOnly) {
+    if (requireSubscriberLookup || !memberIdAndDobOnly) {
       await fillVerifiedText(inquiryPage, WAYSTAR_SELECTORS.inquiry.lastName, expectedLastName, "Last Name");
     }
-    if (subscriberLookupNeedsFirstName && (requireSubscriberLookup || !options.projectConfig?.memberIdAndDobOnly)) {
+    if (requireSubscriberLookup && expectedPatientLookupCode === "10" && subscriberLookupNeedsFirstName) {
+      const patientLookup = inquiryPage.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first();
+      if (await patientLookup.isVisible().catch(() => false)) {
+        // Filling/blurring Last Name can make Waystar rebuild the demographic
+        // block and reset Look Up By to a mode that hides First Name. Restore the
+        // all-four-fields lookup before trying to focus #FName.
+        console.log("[DEBUG] Rechecking subscriber lookup after Last Name before First Name.");
+        await ensureWaystarSubscriberLookup(inquiryPage);
+      }
+    }
+    if (subscriberLookupNeedsFirstName && (requireSubscriberLookup || !memberIdAndDobOnly)) {
       await fillVerifiedText(inquiryPage, WAYSTAR_SELECTORS.inquiry.firstName, expectedFirstName, "First Name");
     }
     if (
       (requireSubscriberLookup && subscriberLookupNeedsDateOfBirth) ||
-      options.projectConfig?.restorePatientLookup ||
-      options.projectConfig?.memberIdAndDobOnly ||
+      restorePatientLookup ||
+      memberIdAndDobOnly ||
+      isBayCarePayer ||
       !options.projectConfig?.useDateOfServiceForPlanDates
     ) {
       await fillVerifiedText(inquiryPage, WAYSTAR_SELECTORS.inquiry.dateOfBirth, expectedDateOfBirth, "Date of Birth", true);
@@ -523,8 +853,8 @@ export async function submitWaystarInquiry(options: {
     }
     await dismissWaystarDatePicker(inquiryPage);
     console.log("[DEBUG] DOB filled, date picker dismissed, entering verification phase");
-    if (options.projectConfig?.memberIdAndDobOnly && !requireSubscriberLookup) {
-      if (options.projectConfig.repairPatientValueReset) {
+    if (memberIdAndDobOnly && !requireSubscriberLookup) {
+      if (options.projectConfig?.repairPatientValueReset) {
         await repairWaystarMemberIdAndDob(inquiryPage, expectedMemberId, expectedDateOfBirth);
       } else {
         await verifyWaystarMemberIdAndDob(inquiryPage, expectedMemberId, expectedDateOfBirth);
@@ -550,6 +880,7 @@ export async function submitWaystarInquiry(options: {
         dateOfBirth: expectedDateOfBirth,
         skipFirstName: !subscriberLookupNeedsFirstName,
         skipDateOfBirth: !subscriberLookupNeedsDateOfBirth,
+        skipPatientLookup: isBayCarePayer,
       });
     }
     console.log("[DEBUG] fillPatientDetails completed");
@@ -575,11 +906,11 @@ export async function submitWaystarInquiry(options: {
     console.log("[DEBUG] After fillPlanDatesFromDateOfService");
   }
 
-  if (options.projectConfig?.restorePatientLookup) {
+  if (restorePatientLookup) {
     console.log("[DEBUG] restorePatientLookup enabled, entering verifyPatients");
     // Date and service changes can rebuild the demographic form. Refill once,
     // then check again after restoring DOS; never submit cleared patient data.
-    const verifyPatients = () => options.projectConfig?.memberIdAndDobOnly
+    const verifyPatients = () => memberIdAndDobOnly
       ? verifyWaystarMemberIdAndDob(inquiryPage, expectedMemberId, expectedDateOfBirth)
       : (options.projectConfig?.exactAetnaDates || options.projectConfig?.exactUmrDates || options.projectConfig?.exactCignaPlanDate
         ? repairMedRevenueAetnaUmrPatientFields : verifyMedRevenueMedicarePatientFields)(inquiryPage, {
@@ -596,7 +927,9 @@ export async function submitWaystarInquiry(options: {
       console.log("[DEBUG] verifyPatients failed, retrying fillPatientDetails");
       await fillPatientDetails();
       await ensureSelectedServiceType(inquiryPage, expectedServiceType);
-      await fillPlanDatesFromDateOfService(inquiryPage, row.dateOfService || "", options.projectConfig);
+      if (options.projectConfig?.useDateOfServiceForPlanDates) {
+        await fillPlanDatesFromDateOfService(inquiryPage, row.dateOfService || "", options.projectConfig);
+      }
       await verifySelectedServiceType(inquiryPage, expectedServiceType);
       await verifyPatients();
       console.log("[DEBUG] Retry verifyPatients completed");
@@ -624,7 +957,7 @@ export async function submitWaystarInquiry(options: {
   await inquiryPage.waitForTimeout(500);
   const outcome = await waitForWaystarEligibilityOutcome(
     inquiryPage,
-    180000,
+    WAYSTAR_PAYER_RESPONSE_TIMEOUT_MS,
     options.isCancelled,
     options.onWaiting,
   );
@@ -632,16 +965,23 @@ export async function submitWaystarInquiry(options: {
     throw new Error("Waystar eligibility cancellation requested.");
   }
   if (outcome === "timeout") {
+    clearResponseFrame(inquiryPage);
     await inquiryPage.getByRole("button", { name: "New Inquiry", exact: true }).click()
       .catch(() => inquiryPage.getByText("New Inquiry", { exact: true }).click());
     await waitForInquiryControls(inquiryPage);
     throw new Error("Waystar eligibility inquiry timed out at the payer.");
   }
   if (outcome === "login") {
+    clearResponseFrame(inquiryPage);
     throw new Error("Waystar session returned to the login page while waiting for the payer response.");
   }
   if (outcome === "stalled") {
-    throw new Error("Waystar eligibility inquiry timed out while waiting for the payer response.");
+    clearResponseFrame(inquiryPage);
+    await inquiryPage.getByRole("button", { name: "New Inquiry", exact: true }).click()
+      .catch(() => inquiryPage.getByText("New Inquiry", { exact: true }).click())
+      .catch(() => {});
+    await waitForInquiryControls(inquiryPage).catch(() => {});
+    throw new Error("Payer response timed out after 40 seconds.");
   }  // Waystar can leave its loading overlay mounted after the payer result is
   // already visible. Do not turn a visible ACTIVE/INACTIVE response into an
   // automation error just because that stale overlay did not disappear.
@@ -649,11 +989,17 @@ export async function submitWaystarInquiry(options: {
   // The status bar can appear before all payer-returned sections finish rendering.
   // Keep the result visible before taking the DOM snapshot.
   await inquiryPage.waitForTimeout(2000);
+  console.log("[DEBUG] Passed overlay wait and 2-second delay");
+  console.log("[DEBUG] Continuing after eligibility response");
 
-  // --- TEMPORARY DEBUG DUMP: remove once we've extended the scraper ---
-  
-  // --- END TEMPORARY DEBUG DUMP ---
-
+  // Discover the document that actually owns the response. The inquiry
+  // controls may no longer exist once the payer response is rendered, so the
+  // response frame is resolved independently from the inquiry frame.
+  const responseRoot = await resolveWaystarResponseRoot(inquiryPage);
+  console.log(
+    "[DEBUG] payload extraction root:",
+    responseRoot === inquiryPage ? "main page" : `frame url="${responseRoot.url() || "about:blank"}"`,
+  );
   const payload = await evaluateWaystarPage(inquiryPage, (selectors) => {
     // ---- generic helpers ----
     function textOf(el: Element | null): string {
@@ -1067,14 +1413,20 @@ const dataId = header.getAttribute("data-id");
         ? valueFromBlocks(readBlocksByHeading("Subscriber Coverage Information"), "Plan Begin Date")
         : coverageBlock?.fields["Plan Begin Date"] || valueFromBlocks(fullCoverageBlocks, "Plan Begin Date") || findRowValueByLabel("Plan Begin Date") || (selectors.exactUmrDates || selectors.exactAetnaDates ? undefined : findRowValueByLabel("Benefit Begin Date")),
       planEndDate: coverageBlock?.fields["Plan End Date"] || valueFromBlocks(fullCoverageBlocks, "Plan End Date") || findRowValueByLabel("Plan End Date"),
-      premiumPaidToDateEnd: coverageBlock?.fields["Premium Paid-to Date End"] || valueFromBlocks(fullCoverageBlocks, "Premium Paid-to Date End"),
+      premiumPaidToDateEnd: coverageBlock?.fields["Premium Paid-to Date End"] ||
+        valueFromBlocks(fullCoverageBlocks, "Premium Paid-to Date End") ||
+        findRowValueByLabel("Premium Paid-to Date End") ||
+        findRowValueByLabel("Premium Paid End Date"),
       insuranceType: coverageBlock?.fields["Insurance Type"] || valueFromBlocks(fullCoverageBlocks, "Insurance Type"),
       otherInsurance: otherInsuranceBlock?.fields["Payer Name"] ?? otherInsuranceBlock?.fields["Insurance Name"] ?? coverageBlock?.fields["Other Insurance Payer Name"] ?? coverageBlock?.fields["Other Insurance"] ?? coverageBlock?.fields["Other Ins"] ?? findRowValueByLabel("Other Insurance Payer Name") ?? findRowValueByLabel("Other Payer Name") ?? findRowValueByLabel("Other Insurance") ?? findRowValueByLabel("Other Ins"),
       otherInsuranceEffectiveDate: otherInsuranceBlock?.fields["Effective Date"] ?? otherInsuranceBlock?.fields["Eligibility Begin Date"] ?? coverageBlock?.fields["Other Insurance Effective Date"] ?? coverageBlock?.fields["Other Insurance Eff Date"] ?? coverageBlock?.fields["Other Ins Eff Date"] ?? findRowValueByLabel("Other Insurance Effective Date") ?? findRowValueByLabel("Other Insurance Eff Date") ?? findRowValueByLabel("Other Ins Eff Date"),
     } : undefined;
 
     const primaryCareProvider = findRowValueByLabel("Primary Care Provider");
-    const ipa = findRowValueByLabel("Independent Physicians Association (IPA)") || findRowValueByLabel("IPA");
+    const ipa = findRowValueByLabel("Independent Physicians Association (IPA)") ||
+      findRowValueByLabel("IPA") ||
+      findRowValueByLabel("IPA Name") ||
+      findRowValueByLabel("Independent Physicians Association");
     const fullSections = selectors.extractFullPayerResponse ? readFullSections() : [];
     const medicarePrescriptionDrugCoverage = selectors.extractFullPayerResponse
       ? readMedicarePrescriptionDrugCoverage()
@@ -1121,6 +1473,8 @@ const dataId = header.getAttribute("data-id");
       planType?: string;
       planSponsor?: string;
       benefitBeginDate?: string;
+      planInformation?: string;
+      benefitInformation?: string;
       benefitSections?: ReturnType<typeof parseSectionContents>;
     } | undefined;
 
@@ -1135,6 +1489,8 @@ const dataId = header.getAttribute("data-id");
         planType: textOf(planTypeEl) || undefined,
         planSponsor: findRowValueByLabel("Plan Sponsor"),
         benefitBeginDate: findRowValueByLabel("Benefit Begin Date") || (selectors.exactAetnaDates ? undefined : findRowValueByLabel("Plan Begin Date")),
+        planInformation: findRowValueByLabel("Plan Information"),
+        benefitInformation: findRowValueByLabel("Benefit Information"),
         benefitSections: hbpcSections.length > 0 ? hbpcSections : undefined,
       };
     }
@@ -1166,14 +1522,14 @@ const dataId = header.getAttribute("data-id");
     exactAetnaDates: Boolean(options.projectConfig?.exactAetnaDates),
     exactCignaPlanDate: Boolean(options.projectConfig?.exactCignaPlanDate),
     responsePlanDateSectionTitle: options.projectConfig?.responsePlanDateSectionTitle ?? "",
-    minimalEligibilityOnly: isExactWaystarPayerMatch(payerName, "BayCare Plus Medicare Advantage (81079)") || isExactWaystarPayerMatch(payerName, "Aetna (Medicare Advantage) (60054MA)") || isExactWaystarPayerMatch(payerName, "United Healthcare(87726)") || isExactWaystarPayerMatch(payerName, "AARP Medicare Advantage Choice Plan (87726)"),
+    minimalEligibilityOnly: isExactWaystarPayerMatch(payerName, "Aetna (Medicare Advantage) (60054MA)") || isExactWaystarPayerMatch(payerName, "United Healthcare(87726)") || isExactWaystarPayerMatch(payerName, "AARP Medicare Advantage Choice Plan (87726)"),
     inquiry: {
       activeCoverageDom: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.activeCoverage),
       sectionHeaders: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.sectionHeaders),
       sectionTitle: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.sectionTitle),
       sectionStatus: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.sectionStatus),
     },
-  });
+  }, responseRoot);
   if (options.projectConfig?.exactUmrDates || options.projectConfig?.exactAetnaDates) {
     // Optional enrichment must never discard an already extracted response.
     try {
@@ -1215,14 +1571,29 @@ const dataId = header.getAttribute("data-id");
     }
   }
   if (options.projectConfig?.extractUhcOtherCoverage || options.projectConfig?.settings?.extractOtherCoverageServiceTypes) {
-    const blocks = await inquiryPage.evaluate(extractMedRevenueUhcOtherCoverage);
-    return { ...payload, fullPayerResponse: {
+    const blocks = await responseRoot.evaluate(
+      buildWaystarPageExpression(extractMedRevenueUhcOtherCoverage, undefined),
+    ) as ReturnType<typeof extractMedRevenueUhcOtherCoverage>;
+    const enriched: WaystarInquiryPayload = { ...payload, fullPayerResponse: {
       ...payload.fullPayerResponse,
       ...(options.projectConfig?.extractUhcOtherCoverage ? { uhcOtherCoveragePayerBlocks: blocks } : {}),
       ...(options.projectConfig?.settings?.extractOtherCoverageServiceTypes ? {
         otherCoverageServiceTypes: [...new Set(blocks.map(block => block.serviceType).filter(Boolean))],
       } : {}),
     } };
+    if (!waystarPayloadHasEligibilityData(enriched)) {
+      throw new Error(
+        `Waystar displayed an eligibility response but no data could be extracted from ${describeWaystarRoot(responseRoot)}. ` +
+        `Frames: ${describePageFrames(inquiryPage)}`,
+      );
+    }
+    return enriched;
+  }
+  if (!waystarPayloadHasEligibilityData(payload)) {
+    throw new Error(
+      `Waystar displayed an eligibility response but no data could be extracted from ${describeWaystarRoot(responseRoot)}. ` +
+      `Frames: ${describePageFrames(inquiryPage)}`,
+    );
   }
   return payload;
 }
@@ -1292,6 +1663,22 @@ export function isExactWaystarPayerMatch(candidate: string, target: string): boo
 const candidateIsAarp = normalizedCandidate.includes("aarp");
   const targetIsAarp = normalizedTarget.includes("aarp");
   if (candidateIsAarp !== targetIsAarp) return false;
+  // Golden Rule shares the UHC family, but it is a distinct Waystar payer.
+  // Never accept a similarly named entry (for example
+  // "UHC golden rule (37602)") in place of the portal's exact dropdown name.
+  const candidateIsGoldenRule = normalizedCandidate.includes("golden rule");
+  const targetIsGoldenRule = normalizedTarget.includes("golden rule");
+  if (candidateIsGoldenRule !== targetIsGoldenRule) return false;
+  if (candidateIsGoldenRule && targetIsGoldenRule) {
+    // The portal's Golden Rule entry is "Golden Rule Insurance Company
+    // (37602)". Accept that exact company and payer ID, not a different Golden
+    // Rule plan or a similarly named UHC suggestion.
+    const candidateId = extractWaystarPayerId(candidate);
+    const targetId = extractWaystarPayerId(target);
+    return normalizedCandidate.includes("golden rule insurance company") &&
+      normalizedTarget.includes("golden rule insurance company") &&
+      Boolean(candidateId && targetId && candidateId === targetId);
+  }
 if (
     normalizedTarget.includes("united healthcare") &&
     normalizedTarget.includes("all states") &&
@@ -1486,16 +1873,51 @@ async function readAdditionalAuthQuestion(page: Page): Promise<string> {
   return match?.[1]?.trim() || "";
 }
 
-async function waitForInquiryControls(page: Page): Promise<void> {
-  const payerInput = page.locator(WAYSTAR_SELECTORS.inquiry.payerInput).first();
-  const payerSelect = page.locator(WAYSTAR_SELECTORS.inquiry.payerSelect).first();
+export class WaystarSubscriberNotFoundError extends Error {
+  constructor(message = "Waystar returned Subscriber Not Found.") {
+    super(message);
+    this.name = "WaystarSubscriberNotFoundError";
+  }
+}
 
-  if (await payerInput.isVisible().catch(() => false)) return;
-  if (await payerSelect.isVisible().catch(() => false)) return;
+export async function isWaystarSubscriberNotFoundResponse(page: Page): Promise<boolean> {
+  const url = page.url() || "";
+  if (!/\/Response\/|HTMLResponse\.aspx/i.test(url)) {
+    return false;
+  }
+  const bodyText = await page.locator("body").innerText().catch(() => "");
+  return /\bsubscriber\s+not\s+found\b/i.test(bodyText);
+}
 
-  await payerInput.or(payerSelect).first().waitFor({ state: "visible", timeout: 30000 }).catch(() => {
-    throw new Error("Waystar DDE opened, but neither payer search control became visible within 30 seconds.");
-  });
+export async function waitForInquiryControls(page: Page, timeoutMs = 30000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastFrameSummary = "";
+
+  while (Date.now() < deadline) {
+    if (page.isClosed()) {
+      throw new Error("Waystar DDE window closed before the payer search control became visible.");
+    }
+
+    const frame = await rememberInquiryFrame(page);
+    if (frame) {
+      console.log(
+        `[DEBUG] Waystar payer controls visible on ${frame === page.mainFrame() ? "main page" : `child frame ${frame.url()}`}.`,
+      );
+      return;
+    }
+
+    if (await isWaystarSubscriberNotFoundResponse(page)) {
+      throw new WaystarSubscriberNotFoundError();
+    }
+
+    lastFrameSummary = describePageFrames(page);
+    await page.waitForTimeout(250);
+  }
+
+  throw new Error(
+    "Waystar DDE opened, but neither payer search control became visible within 30 seconds. " +
+    `Current URL: ${page.url() || "about:blank"}. Frames: ${lastFrameSummary || "none"}.`,
+  );
 }
 
 async function selectInquiryPatientType(page: Page, relationship?: string): Promise<void> {
@@ -1733,6 +2155,12 @@ export function findWaystarPatientLookupOption(
     if (lookupCode === "49") return hasSubscriberId && hasLastName && hasDateOfBirth && !hasFirstName;
     return hasSubscriberId && hasLastName && hasFirstName && hasDateOfBirth;
   };
+  if (lookupCode === "49") {
+    return options.find((option) => normalizeText(option.label) === normalizedExpectedLabel) ??
+      options.find((option) => hasCompatibleFields(option.label)) ??
+      options.find((option) => option.value === lookupCode) ??
+      null;
+  }
   return options.find((option) => option.value === lookupCode) ??
     options.find((option) => normalizeText(option.label) === normalizedExpectedLabel) ??
     options.find((option) => hasCompatibleFields(option.label)) ??
@@ -1795,15 +2223,29 @@ async function selectPatientLookupOption(page: Page, lookupCode: string): Promis
 }
 
 /** Configured flows require all four patient fields, regardless of the payer's default lookup. */
-export async function ensureWaystarSubscriberLookup(page: Page): Promise<void> {
-  console.log("[DEBUG] ensureWaystarSubscriberLookup started");
-  // Early exit: if all 4 fields are already visible AND the correct Look Up By option is selected
-  const fieldsAlreadyVisible = await Promise.all([
-    page.locator(WAYSTAR_SELECTORS.inquiry.memberId).first().isVisible().catch(() => false),
-    page.locator(WAYSTAR_SELECTORS.inquiry.lastName).first().isVisible().catch(() => false),
-    page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().isVisible().catch(() => false),
-    page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().isVisible().catch(() => false),
-  ]).then(([a, b, c, d]) => a && b && c && d);
+export async function ensureWaystarSubscriberLookup(page: Page, lookupCode = "10"): Promise<void> {
+  const requiredFields = lookupCode === "49"
+    ? [
+        WAYSTAR_SELECTORS.inquiry.memberId,
+        WAYSTAR_SELECTORS.inquiry.lastName,
+        WAYSTAR_SELECTORS.inquiry.dateOfBirth,
+      ]
+    : [
+        WAYSTAR_SELECTORS.inquiry.memberId,
+        WAYSTAR_SELECTORS.inquiry.lastName,
+        WAYSTAR_SELECTORS.inquiry.firstName,
+        WAYSTAR_SELECTORS.inquiry.dateOfBirth,
+      ];
+  const requiredDescription = lookupCode === "49"
+    ? "Member ID, Last Name and DOB"
+    : "Member ID, Last Name, First Name and DOB";
+  console.log(`[DEBUG] ensureWaystarSubscriberLookup started (lookupCode=${lookupCode})`);
+  // Early exit: if all required fields are already visible AND the correct Look Up By option is selected
+  const fieldsAlreadyVisible = await Promise.all(
+    requiredFields.map((selector) =>
+      page.locator(selector).first().isVisible().catch(() => false),
+    ),
+  ).then((results) => results.every(Boolean));
   console.log(`[DEBUG] ensureWaystarSubscriberLookup: fieldsAlreadyVisible=${fieldsAlreadyVisible}`);
   
   const lookup = page.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first();
@@ -1813,7 +2255,7 @@ export async function ensureWaystarSubscriberLookup(page: Page): Promise<void> {
     // Also verify the Look Up By dropdown has the correct option selected (if visible)
     if (lookupVisible) {
       const currentValue = await lookup.inputValue().catch(() => "");
-      const expected = findWaystarPatientLookupOption(await readWaystarSelectOptions(lookup), "10");
+      const expected = findWaystarPatientLookupOption(await readWaystarSelectOptions(lookup), lookupCode);
       if (expected && currentValue === expected.value) {
         console.log("[DEBUG] ensureWaystarSubscriberLookup: early exit - all fields visible AND correct option selected");
         return;
@@ -1834,12 +2276,11 @@ export async function ensureWaystarSubscriberLookup(page: Page): Promise<void> {
       await lookup.waitFor({ state: "visible", timeout: 10000 });
     } catch {
       // Still not visible - check if fields appeared anyway
-      const fieldsNowVisible = await Promise.all([
-        page.locator(WAYSTAR_SELECTORS.inquiry.memberId).first().isVisible().catch(() => false),
-        page.locator(WAYSTAR_SELECTORS.inquiry.lastName).first().isVisible().catch(() => false),
-        page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().isVisible().catch(() => false),
-        page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().isVisible().catch(() => false),
-      ]).then(([a, b, c, d]) => a && b && c && d);
+      const fieldsNowVisible = await Promise.all(
+        requiredFields.map((selector) =>
+          page.locator(selector).first().isVisible().catch(() => false),
+        ),
+      ).then((results) => results.every(Boolean));
       if (fieldsNowVisible) {
         console.log("[DEBUG] ensureWaystarSubscriberLookup: fields appeared without lookup dropdown, success");
         return;
@@ -1857,18 +2298,48 @@ export async function ensureWaystarSubscriberLookup(page: Page): Promise<void> {
       console.log("[DEBUG] ensureWaystarSubscriberLookup: lookup visible, waiting for enabled");
       await waitForEnabled(lookup, "Waystar Look Up By");
       console.log("[DEBUG] ensureWaystarSubscriberLookup: lookup enabled, finding option");
-      const expected = findWaystarPatientLookupOption(await readWaystarSelectOptions(lookup), "10");
-      if (!expected) throw new Error("Waystar Look Up By has no option exposing Member ID, Last Name, First Name and DOB.");
+      await lookup.locator("option").first().waitFor({ state: "attached", timeout: 5000 }).catch(() => {});
+      let options = await readWaystarSelectOptions(lookup);
+      let expected = findWaystarPatientLookupOption(options, lookupCode);
+      if (!expected) {
+        const optionDeadline = Date.now() + 5000;
+        while (!expected && Date.now() < optionDeadline) {
+          await page.waitForTimeout(250).catch(() => {});
+          options = await readWaystarSelectOptions(lookup);
+          expected = findWaystarPatientLookupOption(options, lookupCode);
+        }
+      }
+      if (!expected) {
+        const available = options.map((o) => `${o.value}:${o.label}`).join(" | ") || "none";
+        const err = new Error(`Waystar Look Up By has no option exposing ${requiredDescription}. Available options: ${available}`);
+        err.name = "WaystarLookupOptionUnavailableError";
+        throw err;
+      }
       console.log(`[DEBUG] ensureWaystarSubscriberLookup: expected option value=${expected.value}, label=${expected.label}`);
+      const selectStartedAt = Date.now();
       if (await lookup.inputValue() !== expected.value) {
         console.log("[DEBUG] ensureWaystarSubscriberLookup: selecting option");
         await lookup.selectOption(expected.value, { timeout: 10000 });
       }
       await waitForBlockingOverlaysToClear(page, 30000);
-      console.log("[DEBUG] ensureWaystarSubscriberLookup: waiting for 4 fields visible");
-      for (const selector of [WAYSTAR_SELECTORS.inquiry.memberId, WAYSTAR_SELECTORS.inquiry.lastName,
-        WAYSTAR_SELECTORS.inquiry.firstName, WAYSTAR_SELECTORS.inquiry.dateOfBirth]) {
-        await page.locator(selector).first().waitFor({ state: "visible", timeout: 3000 });
+      console.log(`[DEBUG] ensureWaystarSubscriberLookup: waiting for ${requiredFields.length} fields visible`);
+      for (const selector of requiredFields) {
+        try {
+          await page.locator(selector).first().waitFor({ state: "visible", timeout: 10000 });
+        } catch (fieldError) {
+          const fieldLoc = page.locator(selector).first();
+          const count = await page.locator(selector).count().catch(() => -1);
+          const visible = await fieldLoc.isVisible().catch(() => false);
+          const enabled = await fieldLoc.isEnabled().catch(() => false);
+          const lookupVisible = await lookup.isVisible().catch(() => false);
+          const lookupEnabled = await lookup.isEnabled().catch(() => false);
+          console.log(
+            `[DEBUG] ensureWaystarSubscriberLookup fieldDiag: selector=${selector} count=${count} visible=${visible} enabled=${enabled} ` +
+            `lookupVisible=${lookupVisible} lookupEnabled=${lookupEnabled} expectedValue=${expected.value} expectedLabel=${expected.label} ` +
+            `frames=${page.frames().length} elapsedMs=${Date.now() - selectStartedAt}`,
+          );
+          throw fieldError;
+        }
       }
       // A payer/service-type refresh can restore the default after the change event.
       if (await lookup.inputValue() === expected.value) {
@@ -1877,10 +2348,10 @@ export async function ensureWaystarSubscriberLookup(page: Page): Promise<void> {
       }
     } catch (error) {
       console.log(`[DEBUG] ensureWaystarSubscriberLookup: attempt ${attempt + 1} failed: ${error instanceof Error ? error.message : error}`);
-      if (page.isClosed()) throw error;
+      if (page.isClosed() || (error instanceof Error && error.name === "WaystarLookupOptionUnavailableError")) throw error;
     }
   }
-  throw new Error("Waystar inquiry fields were not present on the page before submit: Look Up By must expose Member ID, Last Name, First Name and DOB, with all four fields visible.");
+  throw new Error(`Waystar inquiry fields were not present on the page before submit: Look Up By must expose ${requiredDescription}, with all ${requiredFields.length === 3 ? "three" : "four"} fields visible.`);
 }
 async function selectServiceType(page: Page, serviceTypeCode: string): Promise<void> {
   const serviceType = page.locator(WAYSTAR_SELECTORS.inquiry.serviceType).first();
@@ -2100,7 +2571,7 @@ async function dismissWaystarDatePicker(page: Page): Promise<void> {
   await page.keyboard.press("Escape").catch(() => {});
 }
 async function fillVerifiedText(page: Page, selector: string, value: string, label: string, compareAsDate = false): Promise<void> {
-  console.log(`[DEBUG] fillVerifiedText: ${label} started, selector=${selector}, value=${value}`);
+  console.log(`[DEBUG] fillVerifiedText: ${label} started, selector=${selector}`);
   const input = page.locator(selector).first();
   await input.waitFor({ state: "visible", timeout: 30000 }).catch(() => {
     throw new Error(`Waystar inquiry field ${label} was not visible after 30 seconds.`);
@@ -2115,7 +2586,7 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
   let actualValue = await input.inputValue().catch(() => "");
   let matches = compareAsDate ? waystarDatesMatch(actualValue, value) : actualValue.trim() === value.trim();
   if (!matches) {
-    console.log(`[DEBUG] fillVerifiedText: ${label} first attempt failed, actual=${actualValue}, retrying with typeIntoWaystarInput`);
+    console.log(`[DEBUG] fillVerifiedText: ${label} first attempt did not retain the value, retrying with typeIntoWaystarInput`);
     await typeIntoWaystarInput(input, value, randomBetween(25, 40));
     await commitInputValue(input);
     await page.waitForTimeout(150);
@@ -2123,7 +2594,7 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
     matches = compareAsDate ? waystarDatesMatch(actualValue, value) : actualValue.trim() === value.trim();
   }
   if (!matches) {
-    console.log(`[DEBUG] fillVerifiedText: ${label} second attempt failed, actual=${actualValue}, retrying with fill`);
+    console.log(`[DEBUG] fillVerifiedText: ${label} second attempt did not retain the value, retrying with fill`);
     await input.fill(value);
     await commitInputValue(input);
     await page.waitForTimeout(250);
@@ -2131,9 +2602,9 @@ async function fillVerifiedText(page: Page, selector: string, value: string, lab
     matches = compareAsDate ? waystarDatesMatch(actualValue, value) : actualValue.trim() === value.trim();
   }
   if (!matches) {
-    throw new Error(`Waystar ${label} did not fill correctly. Expected ${value}, found ${actualValue || "blank"}.`);
+    throw new Error(`Waystar ${label} did not fill correctly and the inquiry was not submitted.`);
   }
-  console.log(`[DEBUG] fillVerifiedText: ${label} filled successfully, actual=${actualValue}`);
+  console.log(`[DEBUG] fillVerifiedText: ${label} filled successfully`);
 }
 
 async function commitInputValue(input: Locator): Promise<void> {
@@ -2144,7 +2615,7 @@ export async function verifyWaystarMemberIdAndDob(page: Page, memberId: string, 
   console.log("[DEBUG] verifyWaystarMemberIdAndDob started");
   const actualMemberId = await page.locator(WAYSTAR_SELECTORS.inquiry.memberId).first().inputValue();
   const actualDob = await page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().inputValue();
-  console.log(`[DEBUG] verifyWaystarMemberIdAndDob: expected memberId=${memberId}, actual=${actualMemberId}, expected DOB=${dateOfBirth}, actual=${actualDob}`);
+  console.log("[DEBUG] verifyWaystarMemberIdAndDob: comparing Member ID and Date of Birth fields");
   if (!memberId.trim() || actualMemberId.trim() !== memberId.trim() || !dateOfBirth || !waystarDatesMatch(actualDob, dateOfBirth)) {
     throw new Error("MedRevenue Member ID or Date of Birth did not retain the input value before submit.");
   }
@@ -2205,7 +2676,7 @@ export async function repairMedRevenueAetnaUmrPatientFields(
       if (value === undefined) continue;
       const actual = await page.locator(selector).first().inputValue();
       if (date ? !waystarDatesMatch(actual, value) : actual.trim() !== value.trim()) {
-        console.log(`[DEBUG] repairMedRevenueAetnaUmrPatientFields: refilling ${label}, expected=${value}, actual=${actual}`);
+        console.log(`[DEBUG] repairMedRevenueAetnaUmrPatientFields: refilling ${label}`);
         await fillVerifiedText(page, selector, value, label, date);
       }
     }
@@ -2232,16 +2703,16 @@ async function verifyMedRevenueMedicarePatientFields(
     firstName: await page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().inputValue().catch(() => ""),
     dateOfBirth: await page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().inputValue().catch(() => ""),
   };
-  console.log(`[DEBUG] verifyMedRevenueMedicarePatientFields: expected=${JSON.stringify(expected)}, actual=${JSON.stringify(actual)}`);
+  console.log("[DEBUG] verifyMedRevenueMedicarePatientFields: comparing patient fields");
   const missing: string[] = [];
-  if (actual.memberId.trim() !== expected.memberId.trim()) missing.push(`memberId=${actual.memberId || "blank"}`);
-  if (actual.lastName.trim() !== expected.lastName.trim()) missing.push(`lastName=${actual.lastName || "blank"}`);
-  if (expected.firstName && actual.firstName.trim() !== expected.firstName.trim()) missing.push(`firstName=${actual.firstName || "blank"}`);
+  if (actual.memberId.trim() !== expected.memberId.trim()) missing.push("Member ID changed or was cleared");
+  if (actual.lastName.trim() !== expected.lastName.trim()) missing.push("Last Name changed or was cleared");
+  if (expected.firstName && actual.firstName.trim() !== expected.firstName.trim()) missing.push("First Name changed or was cleared");
   if (expected.dateOfBirth && !waystarDatesMatch(actual.dateOfBirth, expected.dateOfBirth)) {
-    missing.push(`dateOfBirth=${actual.dateOfBirth || "blank"}`);
+    missing.push("Date of Birth changed or was cleared");
   }
   if (missing.length) {
-    throw new Error(`MedRevenue Medicare patient fields were not present before submit. ${missing.join(", ")}.`);
+    throw new Error(`MedRevenue Medicare patient fields were not present before submit: ${missing.join("; ")}.`);
   }
   console.log("[DEBUG] verifyMedRevenueMedicarePatientFields passed");
 }
@@ -2274,7 +2745,7 @@ async function ensureSelectedServiceType(page: Page, serviceTypeCode: string): P
   }
 }
 
-async function verifyInquiryFieldsBeforeSubmit(
+export async function verifyInquiryFieldsBeforeSubmit(
   page: Page,
   expected: {
     serviceTypeCode: string;
@@ -2286,12 +2757,17 @@ async function verifyInquiryFieldsBeforeSubmit(
     dateOfBirth: string;
     skipFirstName?: boolean;
     skipDateOfBirth?: boolean;
+    skipPatientLookup?: boolean;
   },
   retryCount = 0,
 ): Promise<void> {
   console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit started, retryCount=${retryCount}`);
-  const snapshot = await readInquirySnapshot(page);
-  console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit snapshot:`, snapshot);
+  const snapshot = await readInquirySnapshot(
+    page,
+    Boolean(expected.skipPatientLookup),
+    Boolean(expected.skipFirstName),
+    Boolean(expected.skipDateOfBirth),
+  );
   const missing: string[] = [];
 
   if (!findWaystarServiceTypeOption([
@@ -2299,34 +2775,38 @@ async function verifyInquiryFieldsBeforeSubmit(
   ], expected.serviceTypeCode)) {
     missing.push(`serviceType=${snapshot.serviceTypeLabel || snapshot.serviceTypeValue || "blank"}`);
   }
-  // Only validate patientLookup if the dropdown is actually visible on the page
-  const patientLookupVisible = await page.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first().isVisible().catch(() => false);
+  // BayCare does not use Patient Lookup. Do not inspect its dropdown during verification.
+  const patientLookupVisible = expected.skipPatientLookup
+    ? false
+    : await page.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first().isVisible().catch(() => false);
   console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit: patientLookupVisible=${patientLookupVisible}`);
-  if (patientLookupVisible && (expected.patientLookupCode || expected.requireSubscriberLookup) && !findWaystarPatientLookupOption([
+  if (!expected.skipPatientLookup && patientLookupVisible && (expected.patientLookupCode || expected.requireSubscriberLookup) && !findWaystarPatientLookupOption([
     { value: snapshot.patientLookupValue, label: snapshot.patientLookupLabel },
   ], expected.patientLookupCode ?? "10")) {
     missing.push(`patientLookup=${snapshot.patientLookupLabel || snapshot.patientLookupValue || "blank"}`);
   }
   if (snapshot.memberId.trim() !== expected.memberId.trim()) {
-    missing.push(`memberId=${snapshot.memberId || "blank"}`);
+    missing.push("Member ID changed or was cleared");
   }
   if (snapshot.lastName.trim() !== expected.lastName.trim()) {
-    missing.push(`lastName=${snapshot.lastName || "blank"}`);
+    missing.push("Last Name changed or was cleared");
   }
   if (!expected.skipFirstName && snapshot.firstName.trim() !== expected.firstName.trim()) {
-    missing.push(`firstName=${snapshot.firstName || "blank"}`);
+    missing.push("First Name changed or was cleared");
   }
   if (!expected.skipDateOfBirth && !waystarDatesMatch(snapshot.dateOfBirth, expected.dateOfBirth)) {
-    missing.push(`dateOfBirth=${snapshot.dateOfBirth || "blank"}`);
+    missing.push("Date of Birth changed or was cleared");
   }
 
   if (missing.length > 0 && retryCount === 0) {
     console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit: missing fields, retrying: ${missing.join(", ")}`);
     await dismissWaystarDatePicker(page);
     await selectServiceType(page, expected.serviceTypeCode);
-    if (expected.patientLookupCode) {
+    if (!expected.skipPatientLookup && patientLookupVisible && (expected.patientLookupCode === "10" || expected.patientLookupCode === "49")) {
+      await ensureWaystarSubscriberLookup(page, expected.patientLookupCode);
+    } else if (!expected.skipPatientLookup && patientLookupVisible && expected.patientLookupCode) {
       await selectPatientLookupOption(page, expected.patientLookupCode);
-    } else if (expected.requireSubscriberLookup) {
+    } else if (!expected.skipPatientLookup && patientLookupVisible && expected.requireSubscriberLookup) {
       await ensureWaystarSubscriberLookup(page);
     }
     await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.memberId, expected.memberId, "Member ID");
@@ -2354,7 +2834,12 @@ function waystarDatesMatch(actual: string, expected: string): boolean {
   }
 }
 
-async function readInquirySnapshot(page: Page): Promise<WaystarInquirySnapshot> {
+async function readInquirySnapshot(
+  page: Page,
+  skipPatientLookup = false,
+  skipFirstName = false,
+  skipDateOfBirth = false,
+): Promise<WaystarInquirySnapshot> {
   const serviceType = page.locator(WAYSTAR_SELECTORS.inquiry.serviceType).first();
   const selectedServiceOption = serviceType.locator("option:checked").first();
   const selectedService = {
@@ -2362,12 +2847,20 @@ async function readInquirySnapshot(page: Page): Promise<WaystarInquirySnapshot> 
     label: (await selectedServiceOption.textContent().catch(() => "") || "").trim(),
   };
 
-  const patientLookup = page.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first();
-  const selectedPatientLookupOption = patientLookup.locator("option:checked").first();
-  const selectedPatientLookup = {
-    value: await selectedPatientLookupOption.getAttribute("value").then((value) => value || "").catch(() => ""),
-    label: (await selectedPatientLookupOption.textContent().catch(() => "") || "").trim(),
-  };
+  // The BayCare inquiry form has no Patient Lookup control. Avoid querying a
+  // nonexistent locator, because Playwright's default action timeout can make
+  // each read wait up to 30 seconds before the catch handler runs.
+  let selectedPatientLookup = { value: "", label: "" };
+  if (!skipPatientLookup) {
+    const patientLookup = page.locator(WAYSTAR_SELECTORS.inquiry.patientLookup).first();
+    if (await patientLookup.isVisible().catch(() => false)) {
+      const selectedPatientLookupOption = patientLookup.locator("option:checked").first();
+      selectedPatientLookup = {
+        value: await selectedPatientLookupOption.getAttribute("value").then((value) => value || "").catch(() => ""),
+        label: (await selectedPatientLookupOption.textContent().catch(() => "") || "").trim(),
+      };
+    }
+  }
 
   return {
     serviceTypeValue: selectedService.value,
@@ -2376,8 +2869,12 @@ async function readInquirySnapshot(page: Page): Promise<WaystarInquirySnapshot> 
     patientLookupLabel: selectedPatientLookup.label,
     memberId: await page.locator(WAYSTAR_SELECTORS.inquiry.memberId).first().inputValue().catch(() => ""),
     lastName: await page.locator(WAYSTAR_SELECTORS.inquiry.lastName).first().inputValue().catch(() => ""),
-    firstName: await page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().inputValue().catch(() => ""),
-    dateOfBirth: await page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().inputValue().catch(() => ""),
+    firstName: skipFirstName
+      ? ""
+      : await page.locator(WAYSTAR_SELECTORS.inquiry.firstName).first().inputValue().catch(() => ""),
+    dateOfBirth: skipDateOfBirth
+      ? ""
+      : await page.locator(WAYSTAR_SELECTORS.inquiry.dateOfBirth).first().inputValue().catch(() => ""),
   };
 }
 
@@ -2442,7 +2939,7 @@ export async function fillPlanDatesFromDateOfService(
   console.log("[DEBUG] fillPlanDatesFromDateOfService started");
   const planDate = normalizeWaystarDate(dateOfService);
   if (!planDate) throw new Error("DOS is missing for this row. Cannot submit Waystar eligibility using the default Plan Date.");
-  console.log(`[DEBUG] fillPlanDatesFromDateOfService: planDate=${planDate}`);
+  console.log("[DEBUG] fillPlanDatesFromDateOfService: plan date value is present");
   const fromSelector = projectConfig.selectorFallbacks?.planDateFrom ?? "#txtPlanFrom";
   const toSelector = projectConfig.selectorFallbacks?.planDateTo ?? "#txtPlanTo";
   if (projectConfig.typePlanDate) {
@@ -2496,7 +2993,7 @@ export async function fillPlanDatesFromDateOfService(
     await page.waitForTimeout(150);
     const actualFrom = await fromInput.inputValue().catch(() => "");
     const actualTo = hasToInput ? await toInput.inputValue().catch(() => "") : "";
-    console.log(`[DEBUG] fillPlanDatesFromDateOfService: actualFrom=${actualFrom}, actualTo=${actualTo}`);
+    console.log("[DEBUG] fillPlanDatesFromDateOfService: reading Plan Date fields after fill");
     if (waystarDatesMatch(actualFrom, planDate) && (!hasToInput || waystarDatesMatch(actualTo, planDate))) {
       console.log("[DEBUG] fillPlanDatesFromDateOfService passed");
       return;
@@ -2521,13 +3018,13 @@ export async function fillPlanDatesFromDateOfService(
     : hasToInput;
   const actualFrom = await fromInput.inputValue().catch(() => "");
   const actualTo = finalHasToInput ? await toInput.inputValue().catch(() => "") : "";
-  console.log(`[DEBUG] fillPlanDatesFromDateOfService: final actualFrom=${actualFrom}, actualTo=${actualTo}`);
+  console.log("[DEBUG] fillPlanDatesFromDateOfService: Plan Date fields verified");
   if (waystarDatesMatch(actualFrom, planDate) && (!finalHasToInput || waystarDatesMatch(actualTo, planDate))) {
     console.log("[DEBUG] fillPlanDatesFromDateOfService passed (final check)");
     return;
   }
   throw new Error(
-    `MedRevenue Plan Date(s) did not retain the input DOS ${planDate}. From=${actualFrom || "blank"}, To=${finalHasToInput ? actualTo || "blank" : "not shown"}.`,
+    "MedRevenue Plan Date fields did not retain the patient DOS. From/To values did not match the submitted dates.",
   );
 }
 
@@ -2544,6 +3041,24 @@ export function payerSearchTerms(payerName: string, projectConfig?: WaystarPayer
   if (extractWaystarPayerId(payerName) === "87726") {
     return ["UHC", payerName];
   }
+  if (extractWaystarPayerId(payerName) === "37602" || normalized.includes("golden rule")) {
+    // Golden Rule is listed under "Golden Rule Insurance Company (37602)".
+    // Search by the company name so the portal returns that exact entry, then
+    // still commit only the full configured payer name.
+    return ["Golden Rule", payerName];
+  }
+  if (extractWaystarPayerId(payerName) === "55247" || normalized.includes("emblem health")) {
+    return ["Emblem Health", payerName];
+  }
+  if (extractWaystarPayerId(payerName) === "40026" || normalized.includes("healthscope")) {
+    return ["HealthScope", payerName];
+  }
+  if (extractWaystarPayerId(payerName) === "41124" || normalized.includes("national general")) {
+    return ["National General", payerName];
+  }
+  if (extractWaystarPayerId(payerName) === "35182" || normalized.includes("luminare health")) {
+    return ["Luminare Health", payerName];
+  }
 if (normalized.includes("united healthcare") && normalized.includes("all states")) {
     return ["UHC", payerName];
   }
@@ -2553,17 +3068,80 @@ if (normalized.includes("united healthcare") && normalized.includes("all states"
   return Array.from(new Set(["BCBS", state ? `BCBS ${state}` : "", payerName].filter(Boolean)));
 }
 
-async function waitForWaystarEligibilityOutcome(
+type WaystarEligibilityPollResult = {
+  state: "response" | "timeout" | "login" | "waiting";
+  overallStatus: string;
+  sectionStatuses: string;
+  sectionHeaderCount: number;
+  hasCoverageDetails: boolean;
+  bodyLength: number;
+};
+
+/**
+ * Runs inside the browser. It must be self-contained: buildWaystarPageExpression
+ * serializes this function, so referencing Node.js variables here would throw a
+ * ReferenceError inside the page on every poll.
+ */
+export function inspectWaystarEligibilityState(args: {
+  overallStatusSelector: string;
+  sectionStatusSelector: string;
+  sectionHeaderSelector: string;
+}): WaystarEligibilityPollResult {
+  const bodyText = document.body?.innerText || "";
+  const overallStatus =
+    document.querySelector(args.overallStatusSelector)?.textContent?.trim() || "";
+  const sectionStatuses = Array.from(document.querySelectorAll(args.sectionStatusSelector))
+    .map((element) => element.textContent?.trim() || "")
+    .filter(Boolean)
+    .join(" ");
+  const sectionHeaderCount = document.querySelectorAll(args.sectionHeaderSelector).length;
+  const hasCoverageDetails = /coverage details/i.test(bodyText);
+  const base = {
+    overallStatus,
+    sectionStatuses,
+    sectionHeaderCount,
+    hasCoverageDetails,
+    bodyLength: bodyText.length,
+  };
+
+  if (/Eligibility Inquiry Timed Out/i.test(bodyText)) {
+    return { ...base, state: "timeout" };
+  }
+  if (/login\.zirmed\.com/i.test(location.href) || document.querySelector("#loginName")) {
+    return { ...base, state: "login" };
+  }
+
+  const returnedStatus = `${overallStatus} ${sectionStatuses}`;
+  const hasCoverageOutcome =
+    /\b(?:inactive|active)\b/i.test(returnedStatus) ||
+    /\b(?:failed at payer|subscriber not found)\b/i.test(returnedStatus) ||
+    /\b(?:inactive|active)\s+coverage\b/i.test(bodyText);
+  const hasRenderedResult =
+    Boolean(document.querySelector("#btnUpdateInquiry")) &&
+    (sectionHeaderCount > 0 || hasCoverageDetails);
+  const state = hasCoverageOutcome ||
+    hasRenderedResult ||
+    (sectionHeaderCount > 0 && hasCoverageDetails)
+    ? "response"
+    : "waiting";
+
+  return { ...base, state };
+}
+
+export async function waitForWaystarEligibilityOutcome(
   page: Page,
   timeoutMs: number,
   isCancelled?: () => boolean,
   onWaiting?: (elapsedSeconds: number) => Promise<void>,
 ): Promise<"response" | "timeout" | "login" | "stalled" | "cancelled"> {
   console.log(`[DEBUG] waitForWaystarEligibilityOutcome started, timeout=${timeoutMs}ms`);
+  await logWaystarFrameDiagnostics(page, "waitForWaystarEligibilityOutcome start");
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
   let nextHeartbeatAt = startedAt + 15000;
   let pollCount = 0;
+  let consecutiveAllFrameFailures = 0;
+
   while (Date.now() < deadline) {
     if (isCancelled?.()) {
       console.log("[DEBUG] waitForWaystarEligibilityOutcome: cancelled");
@@ -2577,34 +3155,89 @@ async function waitForWaystarEligibilityOutcome(
       await onWaiting(Math.round((Date.now() - startedAt) / 1000));
       nextHeartbeatAt = Date.now() + 15000;
     }
-    pollCount++;
-    const state = await evaluateWaystarPage(page, ({ overallStatusSelector, sectionStatusSelector }) => {
-      const bodyText = document.body?.innerText || "";
-      if (/Eligibility Inquiry Timed Out/i.test(bodyText)) return "timeout";
-      if (/login\.zirmed\.com/i.test(location.href) || document.querySelector("#loginName")) return "login";
 
-      const overallStatus = document.querySelector(overallStatusSelector)?.textContent || "";
-      const sectionStatuses = Array.from(document.querySelectorAll(sectionStatusSelector))
-        .map((element) => element.textContent || "")
-        .join(" ");
-      const returnedStatus = `${overallStatus} ${sectionStatuses}`;
-      const hasCoverageOutcome = /\b(?:inactive|active)\b/i.test(returnedStatus) ||
-        /\b(?:failed at payer|subscriber not found)\b/i.test(returnedStatus) ||
-        /\b(?:inactive|active)\s+coverage\b/i.test(bodyText);
-      const hasRenderedResult = Boolean(document.querySelector("#btnUpdateInquiry")) &&
-        (Boolean(document.querySelector(".SectionHeader")) || /Coverage Details/i.test(bodyText));
-      return hasCoverageOutcome || hasRenderedResult ? "response" : "waiting";
-    }, {
-      overallStatusSelector: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.activeCoverage),
-      sectionStatusSelector: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.sectionStatus),
-    }).catch(() => "waiting") as "response" | "timeout" | "login" | "waiting";
+    pollCount++;
+    const frames = page.frames().filter((frame) => !frame.isDetached());
+    let responseFrame: Frame | null = null;
+    let responseResult: WaystarEligibilityPollResult | null = null;
+    let waitingDiagnostic: WaystarEligibilityPollResult | null = null;
+    let frameErrors = 0;
+    let lastFrameError: { frame: Frame; error: unknown } | null = null;
+
+    for (const frame of frames) {
+      try {
+        const result = (await frame.evaluate(
+          buildWaystarPageExpression(inspectWaystarEligibilityState, {
+            overallStatusSelector: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.activeCoverage),
+            sectionStatusSelector: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.sectionStatus),
+            sectionHeaderSelector: sanitizeDomSelector(WAYSTAR_SELECTORS.inquiry.sectionHeaders),
+          }),
+        )) as WaystarEligibilityPollResult;
+
+        if (result.state === "timeout" || result.state === "login") {
+          console.log(
+            `[DEBUG] waitForWaystarEligibilityOutcome: ${result.state} in ${describeFrame(frame)}`,
+          );
+          return result.state;
+        }
+        if (result.state === "response") {
+          responseFrame = frame;
+          responseResult = result;
+          break;
+        }
+        if (!waitingDiagnostic || result.sectionHeaderCount > waitingDiagnostic.sectionHeaderCount) {
+          waitingDiagnostic = result;
+        }
+      } catch (error) {
+        frameErrors += 1;
+        lastFrameError = { frame, error };
+        console.error(
+          `[DEBUG] eligibility poll ${pollCount} frame ${describeFrame(frame)} evaluation failed: ${
+            error instanceof Error ? error.stack || error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    if (responseFrame && responseResult) {
+      await logWaystarFrameDiagnostics(page, "response detected");
+      await rememberResponseFrame(page, responseFrame);
+      console.log(
+        `[DEBUG] waitForWaystarEligibilityOutcome: response in ${describeFrame(responseFrame)} ` +
+          `overallStatus="${responseResult.overallStatus}" sections=${responseResult.sectionHeaderCount} ` +
+          `coverageDetails=${responseResult.hasCoverageDetails}`,
+      );
+      return "response";
+    }
+
+    if (frames.length > 0 && frameErrors === frames.length) {
+      consecutiveAllFrameFailures += 1;
+      if (consecutiveAllFrameFailures >= 3) {
+        const detail = lastFrameError?.error instanceof Error
+          ? lastFrameError.error.stack || lastFrameError.error.message
+          : String(lastFrameError?.error);
+        throw new Error(
+          `Waystar eligibility polling could not evaluate any frame for ` +
+          `${consecutiveAllFrameFailures} consecutive polls. ` +
+          `Last error from ${lastFrameError ? describeFrame(lastFrameError.frame) : "unknown frame"}: ${detail}. ` +
+          `Frames: ${describePageFrames(page)}`,
+        );
+      }
+    } else {
+      consecutiveAllFrameFailures = 0;
+    }
 
     if (pollCount % 10 === 0) {
-      console.log(`[DEBUG] waitForWaystarEligibilityOutcome: poll ${pollCount}, state=${state}`);
-    }
-    if (state !== "waiting") {
-      console.log(`[DEBUG] waitForWaystarEligibilityOutcome: returning ${state}`);
-      return state;
+      console.log(
+        `[DEBUG] waitForWaystarEligibilityOutcome: poll ${pollCount}, state=waiting, ` +
+          `frames=${frames.length}, frameErrors=${frameErrors}` +
+          (waitingDiagnostic
+            ? `, sections=${waitingDiagnostic.sectionHeaderCount}, coverageDetails=${waitingDiagnostic.hasCoverageDetails}, bodyLength=${waitingDiagnostic.bodyLength}`
+            : ""),
+      );
+      if (frameErrors > 0) {
+        await logWaystarFrameDiagnostics(page, `waitForWaystarEligibilityOutcome poll ${pollCount} diagnostics`);
+      }
     }
     await page.waitForTimeout(1000);
   }

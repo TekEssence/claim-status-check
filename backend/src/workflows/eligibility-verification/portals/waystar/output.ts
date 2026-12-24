@@ -87,7 +87,10 @@ export function formatWaystarInsuranceType(insuranceType?: string, planType?: st
   return base ? `${base} (${planKind})` : planKind;
 }
 
-export function formatWaystarCoverageStatus(result: EligibilityResult | undefined): "active" | "inactive" | "error" {
+export function formatWaystarCoverageStatus(result: EligibilityResult | undefined): "active" | "inactive" | "Subscriber Not Found" | "error" {
+  if (String(result?.coverageStatus ?? "") === "Subscriber Not Found") {
+    return "Subscriber Not Found";
+  }
   return result?.coverageStatus === "active" || result?.coverageStatus === "inactive"
     ? result.coverageStatus
     : "error";

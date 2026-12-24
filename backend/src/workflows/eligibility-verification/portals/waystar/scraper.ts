@@ -223,7 +223,9 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   }),
                   row,
                 });
-                let result = applyWaystarResultDefaults(payer.parseResult(payload, row), row);
+                let result = applyWaystarResultDefaults(payer.parseResult(payload, row), row, {
+                  excelProviderName: excelProviderName(row, credentials),
+                });
                 if (input.projectId === "medrevenue" && payer.id === "medicare") {
                   result = applyMedRevenueMedicareResultMappings(result);
                 }
@@ -258,7 +260,9 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                       }),
                       row,
                     });
-                    result = applyWaystarResultDefaults(payer.parseResult(payload, row), row);
+                    result = applyWaystarResultDefaults(payer.parseResult(payload, row), row, {
+                      excelProviderName: excelProviderName(row, credentials),
+                    });
                     if (input.projectId === "medrevenue") {
                       result = applyMedRevenueMedicareResultMappings(result);
                     }
@@ -288,7 +292,9 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                     }),
                     row,
                   });
-                  result = applyWaystarResultDefaults(payer.parseResult(payload, row), row);
+                  result = applyWaystarResultDefaults(payer.parseResult(payload, row), row, {
+                    excelProviderName: excelProviderName(row, credentials),
+                  });
                   if (input.projectId === "medrevenue" && payer.id === "medicare") {
                     result = applyMedRevenueMedicareResultMappings(result);
                   }
@@ -316,6 +322,106 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   rowIndex: row.originalIndex,
                   update: toWaystarLiveResult(payer.name, row, result),
                 });
+                if (payer.id === "luminare-health") {
+                  const normalizeDiagStatus = (value: unknown): string => {
+                    const text = String(value ?? "").toLowerCase();
+                    if (text.includes("subscriber not found")) return "Subscriber Not Found";
+                    if (text.includes("failed at payer")) return "Failed at Payer";
+                    if (text.includes("inactive")) return "Inactive";
+                    if (text.includes("active")) return "Active";
+                    if (text.includes("error")) return "Error";
+                    return text.trim() ? "Other" : "Empty";
+                  };
+                  const normalizeSectionTitle = (value: unknown): string => {
+                    const text = String(value ?? "").toLowerCase();
+                    if (text.includes("health benefit plan")) return "Health Benefit Plan Coverage";
+                    if (text.includes("subscriber coverage")) return "Subscriber Coverage Information";
+                    if (text.includes("subscriber information")) return "Subscriber Information";
+                    if (text.includes("patient information")) return "Patient Information";
+                    if (text.includes("other coverage")) return "Other Coverage Information";
+                    if (text.includes("payer response")) return "Payer Response";
+                    return text.trim() ? "Other Section" : "Empty";
+                  };
+                  const rawPayload = payload as {
+                    overallStatus?: unknown;
+                    sectionStatuses?: Array<{ title?: unknown; status?: unknown }>;
+                    healthBenefitPlanCoverage?: Record<string, unknown>;
+                  } | null;
+                  const sections = rawPayload?.sectionStatuses ?? [];
+                  await context.log({
+                    level: "info",
+                    eventName: "luminare_diagnostic",
+                    rowIndex: row.originalIndex,
+                    message: `Luminare diagnostic row ${row.originalIndex}`,
+                    meta: {
+                      rowIndex: row.originalIndex,
+                      overallStatus: normalizeDiagStatus(rawPayload?.overallStatus),
+                      sectionCount: sections.length,
+                      sections: sections.map((s) => ({
+                        title: normalizeSectionTitle(s?.title),
+                        status: normalizeDiagStatus(s?.status),
+                      })),
+                      hasHealthBenefitPlanCoverage: Boolean(
+                        rawPayload?.healthBenefitPlanCoverage &&
+                        Object.keys(rawPayload.healthBenefitPlanCoverage).length > 0
+                      ),
+                      parsedCoverageStatus: String(result.coverageStatus ?? ""),
+                      isSubscriberNotFound: String(result.coverageStatus ?? "") === "Subscriber Not Found",
+                      pageCount: page.context().pages().length,
+                      frameCount: page.frames().length,
+                    },
+                  });
+                }
+                if (payer.id === "aetna-medicare") {
+                  const normalizeDiagStatus = (value: unknown): string => {
+                    const text = String(value ?? "").toLowerCase();
+                    if (text.includes("subscriber not found")) return "Subscriber Not Found";
+                    if (text.includes("failed at payer")) return "Failed at Payer";
+                    if (text.includes("inactive")) return "Inactive";
+                    if (text.includes("active")) return "Active";
+                    if (text.includes("error")) return "Error";
+                    return text.trim() ? "Other" : "Empty";
+                  };
+                  const normalizeSectionTitle = (value: unknown): string => {
+                    const text = String(value ?? "").toLowerCase();
+                    if (text.includes("health benefit plan")) return "Health Benefit Plan Coverage";
+                    if (text.includes("subscriber coverage")) return "Subscriber Coverage Information";
+                    if (text.includes("subscriber information")) return "Subscriber Information";
+                    if (text.includes("patient information")) return "Patient Information";
+                    if (text.includes("other coverage")) return "Other Coverage Information";
+                    if (text.includes("payer response")) return "Payer Response";
+                    return text.trim() ? "Other Section" : "Empty";
+                  };
+                  const rawPayload = payload as {
+                    overallStatus?: unknown;
+                    sectionStatuses?: Array<{ title?: unknown; status?: unknown }>;
+                    healthBenefitPlanCoverage?: Record<string, unknown>;
+                  } | null;
+                  const sections = rawPayload?.sectionStatuses ?? [];
+                  await context.log({
+                    level: "info",
+                    eventName: "aetna_medicare_diagnostic",
+                    rowIndex: row.originalIndex,
+                    message: `Aetna Medicare diagnostic row ${row.originalIndex}`,
+                    meta: {
+                      rowIndex: row.originalIndex,
+                      overallStatus: normalizeDiagStatus(rawPayload?.overallStatus),
+                      sectionCount: sections.length,
+                      sections: sections.map((s) => ({
+                        title: normalizeSectionTitle(s?.title),
+                        status: normalizeDiagStatus(s?.status),
+                      })),
+                      hasHealthBenefitPlanCoverage: Boolean(
+                        rawPayload?.healthBenefitPlanCoverage &&
+                        Object.keys(rawPayload.healthBenefitPlanCoverage).length > 0
+                      ),
+                      parsedCoverageStatus: String(result.coverageStatus ?? ""),
+                      isSubscriberNotFound: String(result.coverageStatus ?? "") === "Subscriber Not Found",
+                      pageCount: page.context().pages().length,
+                      frameCount: page.frames().length,
+                    },
+                  });
+                }
                 const extraction = describeEligibilityExtraction(result);
                 if (extraction.missing.length > 0) {
                   rowsWithMissingData.add(row.originalIndex);
@@ -333,7 +439,7 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   rowIndex: row.originalIndex,
                   eventName: "eligibility_row_completed",
                   meta: {
-                    ...(result.metadata ?? {}),
+                    payerId: payer.id,
                     extractedFields: extraction.extracted,
                     missingFields: extraction.missing,
                   },
@@ -741,16 +847,16 @@ export function describeEligibilityExtraction(result: EligibilityResult): {
   if (result.payerId === "blue-shield") {
     return describeEligibilityExtraction({ ...result, payerId: "bcbs-ppo" });
   }
-  if ((result.payerId === "medicare" || result.payerId === "amerigroup-wellpoint" || result.payerId === "bcbs-ppo" || result.payerId === "cigna-open-access-plus" || result.payerId === "baycare-plus-medicare-advantage" || result.payerId === "aetna" || result.payerId === "aetna-medicare-ppo" || result.payerId === "united-healthcare-all-states" || result.payerId === "aarp-medicare-complete" || result.payerId === "umr" || result.payerId === "humana-medicare-ppo" || result.payerId === "av-med")) {
+  if ((result.payerId === "medicare" || result.payerId === "railroad-medicare" || result.payerId === "amerigroup-wellpoint" || result.payerId === "bcbs-ppo" || result.payerId === "cigna-open-access-plus" || result.payerId === "cigna-healthcare-ppo" || result.payerId === "baycare-plus-medicare-advantage" || result.payerId === "aetna" || result.payerId === "aetna-open-access" || result.payerId === "aetna-life-insurance" || result.payerId === "aetna-pos" || result.payerId === "aetna-medicare-ppo" || result.payerId === "united-healthcare-all-states" || result.payerId === "golden-rule-uhc" || result.payerId === "surest-uhc" || result.payerId === "aarp-medicare-complete" || result.payerId === "umr" || result.payerId === "humana-medicare-ppo" || result.payerId === "av-med" || result.payerId === "luminare-health" || result.payerId === "medishare" || result.payerId === "nyship-empire-plan" || result.payerId === "emblem-health" || result.payerId === "priority-health" || result.payerId === "healthscope" || result.payerId === "freedom-life-insurance" || result.payerId === "aetna-medicare" || result.payerId === "aetna-meritain")) {
     const fields = [
-      { label: "Coverage Status", value: result.coverageStatus !== "unknown" && result.coverageStatus !== "error", required: true },
+      { label: "Coverage Status", value: result.coverageStatus === "active" || result.coverageStatus === "inactive", required: true },
       { label: "Eff Date", value: Boolean(result.effectiveDate), required: false },
       { label: "End Date", value: Boolean(result.terminationDate), required: false },
       { label: "Other Ins", value: Boolean(result.otherInsurance), required: false },
       { label: "Other Ins Eff Date", value: Boolean(result.otherInsuranceEffectiveDate), required: false },
       { label: "Relationship to Subscriber", value: Boolean(result.relationshipToSubscriber), required: true },
-      { label: "Plan Type", value: Boolean(result.planType), required: true },
-      { label: "Bot Insurance Type", value: Boolean(result.insuranceType), required: true },
+      { label: "Plan Type", value: Boolean(result.planType), required: result.payerId !== "healthscope" },
+      { label: "Bot Insurance Type", value: Boolean(result.insuranceType), required: result.payerId !== "healthscope" },
     ];
     return {
       extracted: fields.filter((field) => field.value).map((field) => field.label),
@@ -779,12 +885,36 @@ for (const field of ELIGIBILITY_RESULT_FIELDS) {
 export function applyWaystarResultDefaults(
   result: EligibilityResult,
   row: EligibilityInputRow,
+  options: { excelProviderName?: string } = {},
 ): EligibilityResult {
+  const usesExcelProvider = result.payerId === "aetna" || result.payerId === "aetna-open-access" || result.payerId === "aetna-life-insurance" || result.payerId === "aetna-pos";
+  const isSubscriberNotFound = String(result.coverageStatus ?? "") === "Subscriber Not Found";
   return {
     ...result,
-    relationshipToSubscriber:
-      result.relationshipToSubscriber || row.relationshipToSubscriber || "Self",
+    relationshipToSubscriber: isSubscriberNotFound
+      ? result.relationshipToSubscriber
+      : result.relationshipToSubscriber || row.relationshipToSubscriber || "Self",
+    ...(usesExcelProvider
+      ? { primaryCareProvider: options.excelProviderName?.trim() || undefined }
+      : {}),
   };
+}
+
+/**
+ * Aetna's Primary Care Provider output comes from the uploaded Excel provider
+ * information, not from the payer response card. Never reuse the provider name
+ * as an IPA; IPA is extracted from its own response label.
+ */
+function excelProviderName(
+  row: EligibilityInputRow,
+  credentials: { providerName?: string },
+): string | undefined {
+  const raw = (row.raw ?? {}) as Record<string, unknown>;
+  const header = Object.keys(raw).find((candidate) =>
+    /^(?:provider|provider name|primary care provider|pcp)$/i.test(candidate.trim()),
+  );
+  const rowValue = header ? String(raw[header] ?? "").trim() : "";
+  return rowValue || credentials.providerName?.trim() || undefined;
 }
 function isRetryablePayerError(result: EligibilityResult): boolean {
   if (result.coverageStatus === "active" || result.coverageStatus === "inactive") return false;
@@ -820,7 +950,7 @@ async function recoverWaystarSession(page: Page, credentials: Parameters<typeof 
   await closeWaystarInquiryWindows(page);
   await loginToWaystar(page, credentials);
 }
-function isWaystarInquiryTimeout(message: string): boolean {
+export function isWaystarInquiryTimeout(message: string): boolean {
   const normalized = message.toLowerCase();
   return normalized.includes("eligibility inquiry timed out at the payer") ||
     normalized.includes("eligibility inquiry timed out while waiting for the payer response");

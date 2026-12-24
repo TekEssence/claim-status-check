@@ -117,24 +117,21 @@ export function parseWaystarEligibilityResult(
   const patient = result.patientInformation ?? {};
   const subscriberCoverage = result.subscriberCoverageInformation ?? {};
   const payerResponse = result.payerResponse ?? {};
-  const planDateRange = payerId === "bcbs-ppo"
-    ? splitPlanDateRange(asText(subscriberCoverage.planDate))
-    : {};
+  const planDateRange = splitPlanDateRange(asText(subscriberCoverage.planDate));
   const planType = payerId === "umr"
     ? asText(subscriberCoverage.planNetworkName) || coveragePlanType
     : payerId === "av-med"
     ? asText(coverage?.planSponsor) || asText(subscriberCoverage.planSponsor) || coveragePlanType
     : coveragePlanType;
   const planName = coveragePlanName;
-  const effectiveDate = payerId === "av-med"
-    ? asText(coverage?.benefitBeginDate) || asText(subscriberCoverage.planBeginDate) || asText(coverage?.eligibilityBeginDate)
-    : asText(coverage?.eligibilityBeginDate) ||
-      (payerId === "bcbs-ppo" ? asText(subscriberCoverage.planBeginDate) : undefined) ||
-      planDateRange.effectiveDate ||
-      (payerId === "umr" || payerId === "humana-medicare-ppo"
-        ? asText(subscriberCoverage.planBeginDate)
-        : undefined);
-  const terminationDate = asText(coverage?.eligibilityEndDate) || planDateRange.terminationDate;
+  const effectiveDate =
+    asText(coverage?.eligibilityBeginDate) ||
+    planDateRange.effectiveDate ||
+    asText(subscriberCoverage.planBeginDate) ||
+    (payerId === "av-med" ? asText(coverage?.benefitBeginDate) : undefined);
+  const terminationDate =
+    asText(coverage?.eligibilityEndDate) ||
+    planDateRange.terminationDate;
   const professionalOffice = selectProfessionalOfficeBenefits(
     result.professionalOffice,
     coverage?.benefitSections,
@@ -165,13 +162,17 @@ export function parseWaystarEligibilityResult(
     otherInsurance: asText(subscriberCoverage.otherInsurance),
     otherInsuranceEffectiveDate: asText(subscriberCoverage.otherInsuranceEffectiveDate),
 
+    // Patient Information wins for a dependent; Subscriber Information is the
+    // fallback when the portal renders only one demographic card.
+    patientName: asText(patient.patientName) || asText(subscriber.patientName),
     relationshipToSubscriber: asText(patient.relationshipToSubscriber),
     address: asText(patient.address) || asText(subscriber.address),
-
-
+    memberId: asText(subscriber.memberId),
+    dateOfBirth: asText(patient.dateOfBirth) || asText(subscriber.dateOfBirth),
+    sex: asText(patient.sex) || asText(subscriber.sex),
 
     groupNumber: asText(subscriberCoverage.groupNumber),
-    planDate: asText(subscriberCoverage.planDate),
+    planDate: asText(subscriberCoverage.planDate) || asText(subscriberCoverage.planBeginDate),
     primaryCareProvider: asText(result.general?.primaryCareProvider),
     ipa: includeIpa ? asText(result.general?.ipa) : undefined,
     coverageDescription: asText(coverage?.general?.coverageDescription) || planName,
@@ -388,7 +389,8 @@ function normalizeCoverageStatus(value?: string): EligibilityCoverageStatus {
   const normalized = (value ?? "").toLowerCase();
   if (normalized.includes("inactive")) return "inactive";
   if (normalized.includes("active")) return "active";
-  if (normalized.includes("failed at payer") || normalized.includes("subscriber not found")) return "error";
+  if (normalized.includes("subscriber not found")) return "Subscriber Not Found" as EligibilityCoverageStatus;
+  if (normalized.includes("failed at payer")) return "error";
   return "unknown";
 }
 
