@@ -758,9 +758,20 @@ export async function submitWaystarInquiry(options: {
     options.projectConfig?.skipProviderHandling && options.projectConfig.useDateOfServiceForPlanDates,
   );
 
+  const isMarpai = isMarpaiPayer(payerName);
+  if (isMarpai) {
+    console.log(`[MARPAI-DIAG] submitWaystarInquiry started`, {
+      payerName,
+      expectedServiceType,
+      rowIndex: row.originalIndex,
+    });
+  }
   await selectInquiryPatientType(inquiryPage, row.relationshipToSubscriber);
   await humanPause(inquiryPage);
   await selectPayer(inquiryPage, payerName, options.projectConfig);
+  if (isMarpai) {
+    console.log(`[MARPAI-DIAG] selectPayer completed`, { payerName });
+  }
   if (options.projectConfig?.settings?.verifyPayerBeforeSubmit) {
     await verifyWaystarSelectedPayer(inquiryPage, payerName, options.projectConfig);
   }
@@ -979,6 +990,9 @@ export async function submitWaystarInquiry(options: {
   console.log("[DEBUG] Submit button enabled, clicking");
   await submitBtn.click();
   console.log("[DEBUG] Submit clicked");
+  if (isMarpai) {
+    console.log(`[MARPAI-DIAG] Submit clicked, waiting for outcome`, { url: inquiryPage.url() });
+  }
 
   await inquiryPage.waitForTimeout(500);
   const outcome = await waitForWaystarEligibilityOutcome(
@@ -987,14 +1001,18 @@ export async function submitWaystarInquiry(options: {
     options.isCancelled,
     options.onWaiting,
   );
+  if (isMarpai) {
+    console.log(`[MARPAI-DIAG] waitForWaystarEligibilityOutcome returned`, { outcome, url: inquiryPage.url() });
+  }
   if (outcome === "cancelled") {
     throw new Error("Waystar eligibility cancellation requested.");
   }
   if (outcome === "timeout") {
     clearResponseFrame(inquiryPage);
-    await inquiryPage.getByRole("button", { name: "New Inquiry", exact: true }).click()
-      .catch(() => inquiryPage.getByText("New Inquiry", { exact: true }).click());
-    await waitForInquiryControls(inquiryPage);
+    await inquiryPage.getByRole("button", { name: "New Inquiry", exact: true }).click({ timeout: 5000 })
+      .catch(() => inquiryPage.getByText("New Inquiry", { exact: true }).click({ timeout: 5000 }))
+      .catch(() => {});
+    await waitForInquiryControls(inquiryPage).catch(() => {});
     throw new Error("Waystar eligibility inquiry timed out at the payer.");
   }
   if (outcome === "login") {
@@ -2911,9 +2929,12 @@ export async function verifyInquiryFieldsBeforeSubmit(
   }
 
   if (missing.length > 0 && retryCount < 2) {
+    const hasMissing = (field: string) => missing.some((item) => item === field || item.startsWith(`${field}=`));
     console.log(`[DEBUG] verifyInquiryFieldsBeforeSubmit: missing fields, retrying (attempt ${retryCount + 1}): ${missing.join(", ")}`);
     await dismissWaystarDatePicker(page);
-    await selectServiceType(page, expected.serviceTypeCode);
+    if (hasMissing("serviceType")) {
+      await selectServiceType(page, expected.serviceTypeCode);
+    }
     if (!expected.skipPatientLookup && patientLookupVisible && (expected.patientLookupCode === "10" || expected.patientLookupCode === "49")) {
       await ensureWaystarSubscriberLookup(page, expected.patientLookupCode);
     } else if (!expected.skipPatientLookup && patientLookupVisible && expected.patientLookupCode) {
@@ -2921,24 +2942,24 @@ export async function verifyInquiryFieldsBeforeSubmit(
     } else if (!expected.skipPatientLookup && patientLookupVisible && expected.requireSubscriberLookup) {
       await ensureWaystarSubscriberLookup(page);
     }
-    if (missing.some((item) => item.startsWith("patientLookup="))) {
+    if (hasMissing("patientLookup")) {
       if (expected.patientLookupCode) {
         await selectPatientLookupOption(page, expected.patientLookupCode);
       } else if (expected.requireSubscriberLookup) {
         await ensureWaystarSubscriberLookup(page);
       }
     }
-    if (!expected.skipFirstName && missing.some((item) => item.startsWith("firstName="))) {
+    if (!expected.skipFirstName && hasMissing("firstName")) {
       await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.firstName, expected.firstName, "First Name");
     }
-    if (!expected.skipDateOfBirth && missing.some((item) => item.startsWith("dateOfBirth="))) {
+    if (!expected.skipDateOfBirth && hasMissing("dateOfBirth")) {
       await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.dateOfBirth, expected.dateOfBirth, "Date of Birth", true);
       await dismissWaystarDatePicker(page);
     }
-    if (missing.some((item) => item.startsWith("memberId="))) {
+    if (hasMissing("memberId")) {
       await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.memberId, expected.memberId, "Member ID");
     }
-    if (missing.some((item) => item.startsWith("lastName="))) {
+    if (hasMissing("lastName")) {
       await fillVerifiedText(page, WAYSTAR_SELECTORS.inquiry.lastName, expected.lastName, "Last Name");
     }
     return verifyInquiryFieldsBeforeSubmit(page, expected, retryCount + 1);
@@ -3149,6 +3170,11 @@ export async function fillPlanDatesFromDateOfService(
   throw new Error(
     "MedRevenue Plan Date fields did not retain the patient DOS. From/To values did not match the submitted dates.",
   );
+}
+
+function isMarpaiPayer(payerName: string): boolean {
+  const normalized = payerName.toLowerCase();
+  return normalized.includes("marpai") || normalized.includes("35245");
 }
 
 export function payerSearchTerms(payerName: string, projectConfig?: WaystarPayerProjectConfig): string[] {

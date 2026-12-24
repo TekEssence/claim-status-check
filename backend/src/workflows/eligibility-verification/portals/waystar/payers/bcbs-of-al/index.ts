@@ -4,7 +4,7 @@ import { parseWaystarEligibilityResult } from "../eligibility-result-parser";
 export const bcbsOfAlPayer: WaystarPayerHandler = {
   id: "bcbs-of-al",
   name: "BCBS OF AL",
-  portalPayerName: "BCBS OF Alabama (SB510)",
+  portalPayerName: "BCBS  Alabama (SB510)",
   insuranceNameAliases: [
     "bcbs of al",
     "bcbs of alabama",

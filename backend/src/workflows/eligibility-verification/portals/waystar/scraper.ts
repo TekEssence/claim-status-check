@@ -126,6 +126,13 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
         payerBatches: for (const batch of routing.batches) {
           const payer = getWaystarPayer(batch.payerId, input.projectId);
           const payerProjectConfig = getWaystarPayerProjectConfig(projectConfig, payer.id);
+          if (payer.id === "marpai") {
+            console.log(`[MARPAI-DIAG] starting batch`, {
+              payerId: payer.id,
+              portalPayerName: payerProjectConfig.portalPayerName ?? payer.portalPayerName,
+              rowCount: batch.rows.length,
+            });
+          }
           const credentials = findWaystarCredentialsForPayer(credentialProfiles, payer, input.projectId, {
             allowUnscopedCredentials: projectConfig.allowUnscopedCredentials,
           });
@@ -205,6 +212,18 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
               }
 
               try {
+                const resolvedPortalPayerName = payerProjectConfig.portalPayerName ?? payer.portalPayerName;
+                await context.log({
+                  level: "debug",
+                  message: `Starting ${payer.name} eligibility row ${row.originalIndex} (${resolvedPortalPayerName}).`,
+                  rowIndex: row.originalIndex,
+                  eventName: "eligibility_row_started",
+                  meta: {
+                    rowNumber: row.originalIndex,
+                    resolvedPayerId: payer.id,
+                    portalPayerName: resolvedPortalPayerName,
+                  },
+                });
                 ensureRequiredFields(row, payer.requiredFields);
                 let payload = await submitWaystarInquiry({
                   page,
@@ -506,6 +525,13 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   message: `${payer.name} eligibility row ${row.originalIndex} failed; no eligibility data was extracted. Reason: ${safeMessage}`,
                   rowIndex: row.originalIndex,
                   eventName: "eligibility_row_failed",
+                  meta: {
+                    rowNumber: row.originalIndex,
+                    insuranceName: payer.name,
+                    resolvedPayerId: batch.payerId,
+                    handlerId: payer.id,
+                    failureStage: safeMessage,
+                  },
                 });
                 errorReportLines.push(
                   `${payer.name} row ${row.originalIndex}: no eligibility data was fetched because the row failed: ${safeMessage}`,
@@ -961,14 +987,30 @@ export function safeWaystarDiagnostic(message: string): string {
   if (normalized.includes("#fname") || normalized.includes("first name")) return "Waystar First Name entry failed.";
   if (normalized.includes("#lname") || normalized.includes("last name")) return "Waystar Last Name entry failed.";
   if (normalized.includes("authentication") || normalized.includes("verification answer")) return "Waystar authentication failed.";
+  if (normalized.includes("look up by")) return "Waystar Look Up By selection failed.";
+  if (normalized.includes("provider") || normalized.includes("#ddlprov")) return "Waystar provider selection failed.";
+  if (normalized.includes("relationship to subscriber")) return "Waystar relationship to subscriber selection failed.";
+  if (normalized.includes("profile update")) return "Waystar profile update prompt blocked inquiry.";
+  if (normalized.includes("inquiry window") || normalized.includes("inquiry controls") || normalized.includes("inquiry fields were not present") || normalized.includes("payer search control")) {
+    return "Waystar inquiry page controls did not load.";
+  }
+  if (normalized.includes("payer changed")) return "Waystar payer changed before submit.";
+  if (normalized.includes("exact payer suggestion") || normalized.includes("was not found in the dde payer dropdown") || normalized.includes("did not return the exact payer") || normalized.includes("payer selection did not activate")) {
+    return "Waystar payer selection failed (payer not found or not selectable).";
+  }
   if (normalized.includes("payer")) return "Waystar payer selection or response failed.";
   if (normalized.includes("timeout") || normalized.includes("timed out")) return "Waystar eligibility step timed out.";
   return "Waystar eligibility step failed.";
 }
 
-async function closeWaystarInquiryWindows(page: Page): Promise<void> {
-  const secondaryPages = page.context().pages().filter((candidate) => candidate !== page && !candidate.isClosed());
-  await Promise.all(secondaryPages.map((candidate) => candidate.close().catch(() => {})));
+export async function closeWaystarInquiryWindows(page: Page): Promise<void> {
+  if (page.isClosed()) return;
+  try {
+    const secondaryPages = page.context().pages().filter((candidate) => candidate !== page && !candidate.isClosed());
+    await Promise.all(secondaryPages.map((candidate) => candidate.close().catch(() => {})));
+  } catch {
+    // Ignore errors when context/pages are already closing.
+  }
 }
 async function recoverWaystarSession(page: Page, credentials: Parameters<typeof loginToWaystar>[1]): Promise<void> {
   if (page.isClosed()) {

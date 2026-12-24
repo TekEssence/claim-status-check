@@ -11,6 +11,7 @@ export const bcbsPpoPayer: WaystarPayerHandler = {
     "florida blue ppo",
     "florida blue options",
     "florida blue medicare ppo",
+    "florida blue hmo - blue care",
     "bcbs of all states commercial federal",
     "bcbs federal employee plan ppo",
     "bcbs",

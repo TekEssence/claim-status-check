@@ -19,4 +19,16 @@ test("Waystar diagnostics omit patient values", () => {
     safeWaystarDiagnostic("Waystar Verify action received no response after submission attempts."),
     "Waystar Verify action received no response.",
   );
+  assert.equal(
+    safeWaystarDiagnostic("Waystar Look Up By option 10 was not available."),
+    "Waystar Look Up By selection failed.",
+  );
+  assert.equal(
+    safeWaystarDiagnostic("Waystar provider field did not become active after selecting the payer."),
+    "Waystar provider selection failed.",
+  );
+  assert.equal(
+    safeWaystarDiagnostic("Waystar exact payer suggestion Cigna Open Access Plus was not available."),
+    "Waystar payer selection failed (payer not found or not selectable).",
+  );
 });
