@@ -18,8 +18,11 @@ function parseSpecialVisit(text: string): Pick<AetnaResultOverrides, "coinsuranc
   return {};
 }
 
-export function parseAetnaResultOverrides(text: string): AetnaResultOverrides {
+export function parseAetnaEffectiveDate(text: string): string | undefined {
   const date = "([A-Za-z]{3,9}\\s+\\d{1,2},\\s*\\d{4})";
-  const effectiveDate = text.match(new RegExp(`Eligibility\\s*Begin\\s*Date\\s*:?\\s*${date}`, "i"))?.[1];
-  return { effectiveDate, ...parseSpecialVisit(text) };
+  return text.match(new RegExp(`Eligibility\\s*Begin\\s*Date\\s*:?\\s*${date}`, "i"))?.[1];
+}
+
+export function parseAetnaResultOverrides(text: string): AetnaResultOverrides {
+  return { effectiveDate: parseAetnaEffectiveDate(text), ...parseSpecialVisit(text) };
 }

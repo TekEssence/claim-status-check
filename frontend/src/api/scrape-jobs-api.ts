@@ -39,6 +39,7 @@ export type ScrapeJobSummary = {
   clientExecutionId?: string | null;
   workflowId?: string;
   portalId: string;
+  projectId?: string;
   status: ScrapeJobStatus;
   currentCompleted: number;
   totalRows: number;

@@ -37,7 +37,7 @@ function nameInput(page: PortalScope, label: string, field: string): Locator {
     .filter({ visible: true }).first();
 }
 
-async function chooseNameSearch(page: PortalScope): Promise<void> {
+async function chooseNameSearch(page: PortalScope, fast = false): Promise<boolean> {
   const desired = "Patient ID, Patient Last Name, Patient First Name, Date of Birth";
   let control = page.getByLabel(/^Patient Search Option\b/i).filter({ visible: true }).first();
   if (!await control.isVisible()) {
@@ -48,33 +48,52 @@ async function chooseNameSearch(page: PortalScope): Promise<void> {
       container = container.locator("xpath=..");
     }
   }
-  if (!await control.isVisible()) return;
+  if (!await control.isVisible()) return false;
   if (await control.evaluate((element) => element.tagName === "SELECT")) {
     if (await control.locator("option").filter({ hasText: desired }).count()) {
       await control.selectOption({ label: desired });
-      await pause(500);
+      await pause(fast ? 150 : 500);
+      return true;
     }
-    return;
+    return false;
   }
   const text = [await control.inputValue().catch(() => ""), await control.getAttribute("aria-valuetext"), await control.innerText()].join(" ");
-  if (text.includes(desired)) return;
-  await control.scrollIntoViewIfNeeded();
-  await control.click({ timeout: 5_000 });
+  if (text.includes(desired)) return true;
   const option = page.getByRole("option", { name: desired, exact: true })
     .or(page.getByText(desired, { exact: true })).filter({ visible: true }).first();
-  if (!await option.waitFor({ state: "visible", timeout: 2_000 }).then(() => true, () => false)) {
-    await control.press("Escape");
-    return;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await control.scrollIntoViewIfNeeded();
+    await control.click({ timeout: 5_000 });
+    if (!await option.waitFor({ state: "visible", timeout: 2_000 }).then(() => true, () => false)) {
+      await control.press("Escape");
+      return false;
+    }
+    try {
+      // MUI can replace an option while Playwright waits for it to become stable.
+      // Dispatching on the current element avoids waiting on the detached copy.
+      await option.dispatchEvent("click", undefined, { timeout: 2_000 });
+      await pause(fast ? 150 : 500);
+      const selected = [
+        await control.inputValue().catch(() => ""),
+        await control.getAttribute("aria-valuetext").catch(() => ""),
+        await control.innerText().catch(() => ""),
+      ].join(" ");
+      if (selected.includes(desired)) return true;
+      const namesVisible = await nameInput(page, "Patient First Name", "patientFirstName").isVisible()
+        && await nameInput(page, "Patient Last Name", "patientLastName").isVisible();
+      if (namesVisible && !await option.isVisible().catch(() => false)) return true;
+    } catch {
+      // Reopen the refreshed dropdown and resolve its current option.
+    }
   }
-  await option.click({ timeout: 5_000 });
-  await pause(500);
+  return false;
 }
 
-async function enterName(input: Locator, value: string, label: string): Promise<void> {
+async function enterName(input: Locator, value: string, label: string, fast = false): Promise<void> {
   await input.fill("");
-  await input.pressSequentially(value, { delay: 150 });
+  await input.pressSequentially(value, { delay: fast ? 60 : 150 });
   await input.press("Tab");
-  await pause(350);
+  await pause(fast ? 150 : 350);
   if ((await input.inputValue()).trim() !== value) {
     throw new Error(`${label} did not retain the value entered from the input workbook.`);
   }
@@ -84,11 +103,21 @@ export async function fillAvailityPatientName(
   page: PortalScope,
   row: Record<string, unknown>,
   preferNameSearch = false,
+  requireNameSearch = false,
+  fast = false,
 ): Promise<void> {
   const name = resolveAvailityPatientName(row);
-  if (preferNameSearch || (name.firstName && name.lastName)) await chooseNameSearch(page);
+  if (requireNameSearch || preferNameSearch || (name.firstName && name.lastName)) {
+    const selectedNameSearch = await chooseNameSearch(page, fast);
+    if (requireNameSearch && !selectedNameSearch) {
+      throw new Error("Could not select Patient ID, Patient Last Name, Patient First Name, Date of Birth.");
+    }
+  }
   const first = nameInput(page, "Patient First Name", "patientFirstName");
   const last = nameInput(page, "Patient Last Name", "patientLastName");
+  if (requireNameSearch) {
+    await Promise.all([first.waitFor({ state: "visible", timeout: 5_000 }), last.waitFor({ state: "visible", timeout: 5_000 })]);
+  }
   const visibleFirst = await first.isVisible();
   const visibleLast = await last.isVisible();
   const missing: string[] = [];
@@ -97,12 +126,12 @@ export async function fillAvailityPatientName(
     [last, visibleLast, name.lastName, "Patient Last Name"],
   ] as const) {
     if (!visible || value) continue;
-    const required = preferNameSearch || await input.getAttribute("required") !== null
+    const required = requireNameSearch || preferNameSearch || await input.getAttribute("required") !== null
       || await input.getAttribute("aria-required") === "true";
     if (required) missing.push(label);
   }
   if (missing.length) throw new Error(`Missing ${missing.join(" or ")} in the input workbook for the selected patient search option.`);
   // Clear optional fields too, so a previous patient's name cannot carry over.
-  if (visibleLast) await enterName(last, name.lastName, "Patient Last Name");
-  if (visibleFirst) await enterName(first, name.firstName, "Patient First Name");
+  if (visibleLast) await enterName(last, name.lastName, "Patient Last Name", fast);
+  if (visibleFirst) await enterName(first, name.firstName, "Patient First Name", fast);
 }

@@ -35,7 +35,7 @@ export async function getAutomationJobDetails(jobId: string) {
   return getScrapeJobDetails(jobId);
 }
 
-type AutomationJobScope = Pick<AutomationJobSummary, "workflowId" | "portalId">;
+type AutomationJobScope = Pick<AutomationJobSummary, "workflowId" | "portalId" | "metadata">;
 
 export async function startAutomationJob(formData: FormData): Promise<string> {
   if (isAwsWorkflowMode()) {
@@ -56,10 +56,16 @@ export async function startAutomationJob(formData: FormData): Promise<string> {
 export async function getCurrentAutomationJob(options: {
   workflowId?: string;
   portalId?: string;
+  projectId?: string;
 } = {}) {
-  const matchesRequestedScope = (job: AutomationJobScope) =>
-    (!options.workflowId || job.workflowId === options.workflowId) &&
-    (!options.portalId || job.portalId === options.portalId);
+  const matchesRequestedScope = (job: AutomationJobScope) => {
+    const projectId = job.portalId === "noridian" && job.metadata?.projectId !== "apex"
+      ? "medrevenue"
+      : job.metadata?.projectId;
+    return (!options.workflowId || job.workflowId === options.workflowId)
+      && (!options.portalId || job.portalId === options.portalId)
+      && (!options.projectId || projectId === options.projectId);
+  };
 
   if (isAwsWorkflowMode()) {
     const jobs = await listAutomationJobs(50);
@@ -94,6 +100,7 @@ export async function listAutomationJobs(limit = 25): Promise<AutomationJobSumma
         jobId: job.jobId,
         workflowId: job.workflowId || "claim-status",
         portalId: job.portalId,
+        ...(job.projectId ? { metadata: { projectId: job.projectId } } : {}),
         payerId: null,
         status: job.status,
         currentCompleted: job.currentCompleted,

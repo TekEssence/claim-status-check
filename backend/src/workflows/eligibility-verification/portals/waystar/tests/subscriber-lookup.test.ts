@@ -80,15 +80,20 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
     isDisabled: async () => false,
     inputValue: async () => (attempt === 0 ? "0" : "10"),
     selectOption: async () => {},
+    evaluate: async () => [
+      { value: "10", label: "Sbr ID, LName, FName, DOB", disabled: false },
+    ],
     locator: (sel: string) => (sel === "option" ? mockOptionLocator : mockLookupLocator),
   };
 
   const makeFieldLocator = (selector: string) => ({
+    count: async () => 1,
     first: () => ({
       isVisible: async () => false,
+      isEnabled: async () => false,
       waitFor: async (opts: { state?: string; timeout?: number }) => {
         fieldWaitTimeouts.push(opts.timeout ?? 0);
-        if (attempt === 0 && selector === "#DOB") {
+        if (attempt === 0 && selector.includes("#DOB")) {
           attempt += 1;
           throw new Error("Timeout 10000ms exceeded");
         }
@@ -98,6 +103,7 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
 
   const mockPage = {
     isClosed: () => false,
+    frames: () => [],
     locator: (selector: string) => {
       if (selector.includes("PatientLookup")) return mockLookupLocator;
       if (selector.includes("loading") || selector.includes("overlay") || selector.includes("spinner") || selector.includes("modal")) {
@@ -428,15 +434,20 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
     isDisabled: async () => false,
     inputValue: async () => (attempt === 0 ? "0" : "10"),
     selectOption: async () => {},
+    evaluate: async () => [
+      { value: "10", label: "Sbr ID, LName, FName, DOB", disabled: false },
+    ],
     locator: (sel: string) => (sel === "option" ? mockOptionLocator : mockLookupLocator),
   };
 
   const makeFieldLocator = (selector: string) => ({
+    count: async () => 1,
     first: () => ({
       isVisible: async () => false,
+      isEnabled: async () => false,
       waitFor: async (opts: { state?: string; timeout?: number }) => {
         fieldWaitTimeouts.push(opts.timeout ?? 0);
-        if (attempt === 0 && selector === "#DOB") {
+        if (attempt === 0 && selector.includes("#DOB")) {
           attempt += 1;
           throw new Error("Timeout 10000ms exceeded");
         }
@@ -446,6 +457,7 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
 
   const mockPage = {
     isClosed: () => false,
+    frames: () => [],
     locator: (selector: string) => {
       if (selector.includes("PatientLookup")) return mockLookupLocator;
       if (selector.includes("loading") || selector.includes("overlay") || selector.includes("spinner") || selector.includes("modal")) {
@@ -777,15 +789,20 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
     isDisabled: async () => false,
     inputValue: async () => (attempt === 0 ? "0" : "10"),
     selectOption: async () => {},
+    evaluate: async () => [
+      { value: "10", label: "Sbr ID, LName, FName, DOB", disabled: false },
+    ],
     locator: (sel: string) => (sel === "option" ? mockOptionLocator : mockLookupLocator),
   };
 
   const makeFieldLocator = (selector: string) => ({
+    count: async () => 1,
     first: () => ({
       isVisible: async () => false,
+      isEnabled: async () => false,
       waitFor: async (opts: { state?: string; timeout?: number }) => {
         fieldWaitTimeouts.push(opts.timeout ?? 0);
-        if (attempt === 0 && selector === "#DOB") {
+        if (attempt === 0 && selector.includes("#DOB")) {
           attempt += 1;
           throw new Error("Timeout 10000ms exceeded");
         }
@@ -795,6 +812,7 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
 
   const mockPage = {
     isClosed: () => false,
+    frames: () => [],
     locator: (selector: string) => {
       if (selector.includes("PatientLookup")) return mockLookupLocator;
       if (selector.includes("loading") || selector.includes("overlay") || selector.includes("spinner") || selector.includes("modal")) {
@@ -1119,15 +1137,20 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
     isDisabled: async () => false,
     inputValue: async () => (attempt === 0 ? "0" : "10"),
     selectOption: async () => {},
+    evaluate: async () => [
+      { value: "10", label: "Sbr ID, LName, FName, DOB", disabled: false },
+    ],
     locator: (sel: string) => (sel === "option" ? mockOptionLocator : mockLookupLocator),
   };
 
   const makeFieldLocator = (selector: string) => ({
+    count: async () => 1,
     first: () => ({
       isVisible: async () => false,
+      isEnabled: async () => false,
       waitFor: async (opts: { state?: string; timeout?: number }) => {
         fieldWaitTimeouts.push(opts.timeout ?? 0);
-        if (attempt === 0 && selector === "#DOB") {
+        if (attempt === 0 && selector.includes("#DOB")) {
           attempt += 1;
           throw new Error("Timeout 10000ms exceeded");
         }
@@ -1137,6 +1160,7 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
 
   const mockPage = {
     isClosed: () => false,
+    frames: () => [],
     locator: (selector: string) => {
       if (selector.includes("PatientLookup")) return mockLookupLocator;
       if (selector.includes("loading") || selector.includes("overlay") || selector.includes("spinner") || selector.includes("modal")) {
@@ -1459,15 +1483,20 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
     isDisabled: async () => false,
     inputValue: async () => (attempt === 0 ? "0" : "10"),
     selectOption: async () => {},
+    evaluate: async () => [
+      { value: "10", label: "Sbr ID, LName, FName, DOB", disabled: false },
+    ],
     locator: (sel: string) => (sel === "option" ? mockOptionLocator : mockLookupLocator),
   };
 
   const makeFieldLocator = (selector: string) => ({
+    count: async () => 1,
     first: () => ({
       isVisible: async () => false,
+      isEnabled: async () => false,
       waitFor: async (opts: { state?: string; timeout?: number }) => {
         fieldWaitTimeouts.push(opts.timeout ?? 0);
-        if (attempt === 0 && selector === "#DOB") {
+        if (attempt === 0 && selector.includes("#DOB")) {
           attempt += 1;
           throw new Error("Timeout 10000ms exceeded");
         }
@@ -1477,6 +1506,7 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
 
   const mockPage = {
     isClosed: () => false,
+    frames: () => [],
     locator: (selector: string) => {
       if (selector.includes("PatientLookup")) return mockLookupLocator;
       if (selector.includes("loading") || selector.includes("overlay") || selector.includes("spinner") || selector.includes("modal")) {
@@ -1807,15 +1837,20 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
     isDisabled: async () => false,
     inputValue: async () => (attempt === 0 ? "0" : "10"),
     selectOption: async () => {},
+    evaluate: async () => [
+      { value: "10", label: "Sbr ID, LName, FName, DOB", disabled: false },
+    ],
     locator: (sel: string) => (sel === "option" ? mockOptionLocator : mockLookupLocator),
   };
 
   const makeFieldLocator = (selector: string) => ({
+    count: async () => 1,
     first: () => ({
       isVisible: async () => false,
+      isEnabled: async () => false,
       waitFor: async (opts: { state?: string; timeout?: number }) => {
         fieldWaitTimeouts.push(opts.timeout ?? 0);
-        if (attempt === 0 && selector === "#DOB") {
+        if (attempt === 0 && selector.includes("#DOB")) {
           attempt += 1;
           throw new Error("Timeout 10000ms exceeded");
         }
@@ -1825,6 +1860,7 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
 
   const mockPage = {
     isClosed: () => false,
+    frames: () => [],
     locator: (selector: string) => {
       if (selector.includes("PatientLookup")) return mockLookupLocator;
       if (selector.includes("loading") || selector.includes("overlay") || selector.includes("spinner") || selector.includes("modal")) {
@@ -2156,15 +2192,20 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
     isDisabled: async () => false,
     inputValue: async () => (attempt === 0 ? "0" : "10"),
     selectOption: async () => {},
+    evaluate: async () => [
+      { value: "10", label: "Sbr ID, LName, FName, DOB", disabled: false },
+    ],
     locator: (sel: string) => (sel === "option" ? mockOptionLocator : mockLookupLocator),
   };
 
   const makeFieldLocator = (selector: string) => ({
+    count: async () => 1,
     first: () => ({
       isVisible: async () => false,
+      isEnabled: async () => false,
       waitFor: async (opts: { state?: string; timeout?: number }) => {
         fieldWaitTimeouts.push(opts.timeout ?? 0);
-        if (attempt === 0 && selector === "#DOB") {
+        if (attempt === 0 && selector.includes("#DOB")) {
           attempt += 1;
           throw new Error("Timeout 10000ms exceeded");
         }
@@ -2174,6 +2215,7 @@ test("ensureWaystarSubscriberLookup waits for option attachment on retry and use
 
   const mockPage = {
     isClosed: () => false,
+    frames: () => [],
     locator: (selector: string) => {
       if (selector.includes("PatientLookup")) return mockLookupLocator;
       if (selector.includes("loading") || selector.includes("overlay") || selector.includes("spinner") || selector.includes("modal")) {

@@ -107,6 +107,17 @@ test("scopes verification answers to the matching username", async () => {
     { username: "user-two", question: "First Job", answer: "Nurse" },
   ]);
 });
+
+test("prefers the current account's answer over an unscoped answer for the same question", async () => {
+  const profiles = await readWaystarCredentialProfiles(workbookFile({
+    credentialsRows: [{ Username: "account-one", Password: "sample-password" }],
+    verificationRows: [
+      { Question: "First Job", Answer: "GlobalAnswer" },
+      { Username: "account-one", Question: "First Job", Answer: "AccountAnswer" },
+    ],
+  }));
+  assert.equal(profiles[0].verificationAnswers[0].answer, "AccountAnswer");
+});
 test("selects the credential row matching the routed payer", async () => {
   const profiles = await readWaystarCredentialProfiles(workbookFile({
     credentialsRows: [

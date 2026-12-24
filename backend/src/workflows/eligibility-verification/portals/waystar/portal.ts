@@ -144,6 +144,8 @@ export async function loginToWaystar(page: Page, credentials: WaystarCredentials
   await page.locator(WAYSTAR_SELECTORS.navigation.eligibility).first().waitFor({
     state: "visible",
     timeout: 30000,
+  }).catch(async () => {
+    throw new Error(waystarLoginPageError(await classifyWaystarLoginPage(page)));
   });
   authenticatedWaystarContexts.add(page.context());
 }
@@ -277,6 +279,10 @@ async function clickWaystarActionWhenAvailable(page: Page, label: string, timeou
       await page.locator(WAYSTAR_SELECTORS.additionalAuth.answer).first().isVisible().catch(() => false)
     ) {
       return false;
+    }
+    const pageState = await classifyWaystarLoginPage(page);
+    if (pageState === "browser-challenge" || pageState === "access-denied") {
+      throw new Error(waystarLoginPageError(pageState));
     }
     await page.waitForTimeout(500);
   }
@@ -941,12 +947,15 @@ export async function submitWaystarInquiry(options: {
     await verifyWaystarSelectedPayer(inquiryPage, payerName, options.projectConfig);
     console.log("[DEBUG] After verifyWaystarSelectedPayer");
   }
+  await dismissWaystarDatePicker(inquiryPage);
+  await ensureSelectedServiceType(inquiryPage, expectedServiceType);
   // Ensure Submit button is ready
   console.log("[DEBUG] Before submit button waitFor visible");
   const submitBtn = inquiryPage.locator(WAYSTAR_SELECTORS.inquiry.submit).first();
   await submitBtn.waitFor({ state: "visible", timeout: 10000 });
   console.log("[DEBUG] Submit button visible, waiting for enabled");
   await waitForEnabled(submitBtn, "Submit Inquiry");
+  await verifySelectedServiceType(inquiryPage, expectedServiceType);
   console.log("[DEBUG] Submit button enabled, clicking");
   await Promise.all([
     inquiryPage.waitForLoadState("networkidle").catch(() => {}),
@@ -1650,7 +1659,7 @@ export async function verifyWaystarSelectedPayer(page: Page, expected: string, c
       : await select.locator("option:checked").innerText();
     console.log(`[DEBUG] verifyWaystarSelectedPayer: expected=${expected}, actual=${actual}`);
     if (!matchesConfiguredWaystarPayer(actual, expected, config)) {
-      throw new Error(`Waystar payer changed or was not selected. Expected ${expected}, found ${actual || "blank"}. Inquiry was not submitted.`);
+      throw new Error("Waystar payer changed or was not selected. Inquiry was not submitted.");
     }
   }
   console.log("[DEBUG] verifyWaystarSelectedPayer passed");
@@ -1758,6 +1767,43 @@ export function findWaystarServiceTypeOption(
   return null;
 }
 
+export type WaystarLoginPageState = "authenticated-home" | "additional-authentication" | "profile-update" |
+  "login-form" | "browser-challenge" | "access-denied" | "unknown";
+
+export async function classifyWaystarLoginPage(page: Page): Promise<WaystarLoginPageState> {
+  const signals = await page.evaluate(() => {
+    const body = (document.body?.innerText || "").toLowerCase();
+    const challengeVisible = Array.from(document.querySelectorAll<HTMLElement>(
+      "iframe[src*='captcha' i], [id*='captcha' i], [class*='captcha' i], #cf-challenge-running",
+    )).some((element) => element.getBoundingClientRect().height > 0 && window.getComputedStyle(element).visibility !== "hidden");
+    return {
+      browserChallenge: challengeVisible || /verify you are human|checking your browser|unusual traffic/.test(body),
+      accessDenied: /access denied|request blocked|error 403|forbidden/.test(body),
+    };
+  }).catch(() => ({ browserChallenge: false, accessDenied: false }));
+  if (signals.browserChallenge) return "browser-challenge";
+  if (signals.accessDenied) return "access-denied";
+  if (await page.locator(WAYSTAR_SELECTORS.navigation.eligibility).first().isVisible().catch(() => false) ||
+      await page.locator(".header-account-search-text").first().isVisible().catch(() => false)) return "authenticated-home";
+  if (/AdditionalAuthentication/i.test(page.url()) ||
+      await page.locator(WAYSTAR_SELECTORS.additionalAuth.verify).first().isVisible().catch(() => false)) return "additional-authentication";
+  if (page.frames().some((frame) => /ProfileUpdate|ExternalUserManagement/i.test(frame.url()))) return "profile-update";
+  if (await page.locator(WAYSTAR_SELECTORS.login.username).first().isVisible().catch(() => false)) return "login-form";
+  return "unknown";
+}
+
+function waystarLoginPageError(state: WaystarLoginPageState): string {
+  switch (state) {
+    case "browser-challenge": return "Waystar opened a browser challenge after login.";
+    case "access-denied": return "Waystar opened an access denied page after login.";
+    case "login-form": return "Waystar returned to the login form after sign in.";
+    case "profile-update": return "Waystar remained on the profile update page after login.";
+    case "additional-authentication": return "Waystar remained on the additional authentication page after Verify.";
+    case "authenticated-home": return "Waystar home opened but Eligibility navigation was unavailable.";
+    default: return "Waystar opened an unrecognized page after login.";
+  }
+}
+
 async function handleAdditionalAuthentication(
   page: Page,
   verificationAnswers: WaystarSecurityQuestion[],
@@ -1772,8 +1818,8 @@ async function handleAdditionalAuthentication(
     page.locator(".header-account-search-text").first()
       .waitFor({ state: "visible", timeout: 30000 })
       .then(() => "authenticated-home" as const),
-  ]).catch(() => {
-    throw new Error("Waystar did not show the additional authentication page or an authenticated home page after login.");
+  ]).catch(async () => {
+    throw new Error(waystarLoginPageError(await classifyWaystarLoginPage(page)));
   });
 
   if (authenticationOutcome !== "additional-auth") return;
@@ -1786,19 +1832,20 @@ async function handleAdditionalAuthentication(
   const questionText = await readAdditionalAuthQuestion(page);
   const answer = resolveWaystarSecurityAnswer(questionText, verificationAnswers);
   if (!answer) {
-    throw new Error(`Waystar additional authentication question is not configured in the verification sheet: ${questionText || "unknown question"}`);
+    throw new Error("Waystar additional authentication question is not configured in the verification sheet.");
   }
 
   const trustDevice = page.locator(WAYSTAR_SELECTORS.additionalAuth.trustDevice).first();
-  if (await trustDevice.isVisible().catch(() => false)) {
-    await trustDevice.check().catch(() => {});
+  if (await trustDevice.isVisible().catch(() => false) && await trustDevice.isChecked().catch(() => false)) {
+    await trustDevice.uncheck({ force: true });
+    if (await trustDevice.isChecked()) throw new Error("Waystar Trust this device option remained selected.");
   }
 
-  await fillVerifiedText(page, WAYSTAR_SELECTORS.additionalAuth.answer, answer, "Verification Answer");
+  await fillWaystarVerificationAnswer(page, answer);
   const verify = page.locator(WAYSTAR_SELECTORS.additionalAuth.verify).first();
   await verify.waitFor({ state: "visible", timeout: 30000 });
   if (options.robustAdditionalAuthentication) {
-    await submitPaymentEobAdditionalAuthentication(page, verify, questionText);
+    await submitPaymentEobAdditionalAuthentication(page, verify);
     return;
   }
   await Promise.all([
@@ -1824,26 +1871,46 @@ export async function isWaystarAdditionalAuthenticationPending(page: Page): Prom
   return page.locator(WAYSTAR_SELECTORS.additionalAuth.answer).first().isVisible();
 }
 
-async function submitPaymentEobAdditionalAuthentication(page: Page, verify: Locator, questionText: string): Promise<void> {
+export async function fillWaystarVerificationAnswer(page: Page, configuredAnswer: string): Promise<void> {
+  const answer = configuredAnswer.replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+  if (!answer) throw new Error("Waystar verification answer is empty after removing surrounding whitespace.");
+  const input = page.locator(WAYSTAR_SELECTORS.additionalAuth.answer).first();
+  await input.waitFor({ state: "visible", timeout: 30000 });
+  await waitForEnabled(input, "Waystar Verification Answer");
+  await input.fill(answer);
+  await input.blur().catch(() => {});
+  if (await input.inputValue() !== answer) {
+    throw new Error("Waystar verification answer field did not retain the exact configured answer.");
+  }
+}
+
+export async function submitPaymentEobAdditionalAuthentication(page: Page, verify: Locator): Promise<void> {
   const answerInput = page.locator(WAYSTAR_SELECTORS.additionalAuth.answer).first();
   await waitForEnabled(verify, "Waystar Verify action");
   const errorSelector = ".validation-summary-errors:visible, .field-validation-error:visible, .alert-danger:visible, .error:visible, [role='alert']:visible";
+
+  const hasVisibleError = async (): Promise<boolean> => {
+    const errors = await page.locator(errorSelector).allTextContents().catch(() => []);
+    if (errors.some((value) => value.trim().length > 0)) return true;
+    return page.getByText(/error validating answer|invalid (security |verification )?answer|incorrect (security |verification )?answer/i)
+      .first().isVisible().catch(() => false);
+  };
 
   const waitForOutcome = async (timeout: number): Promise<"completed" | "rejected" | "no-response"> => {
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
       if (!await isWaystarAdditionalAuthenticationPending(page)) return "completed";
-      if (await page.locator(errorSelector).first().isVisible().catch(() => false)) return "rejected";
+      if (await hasVisibleError()) return "rejected";
       await page.waitForTimeout(250);
     }
     return "no-response";
   };
 
   await verify.click().catch(() => {});
-  let outcome = await waitForOutcome(5000);
+  let outcome = await waitForOutcome(30000);
   if (outcome === "no-response") {
     await answerInput.press("Enter").catch(() => {});
-    outcome = await waitForOutcome(5000);
+    outcome = await waitForOutcome(10000);
   }
   if (outcome === "no-response") {
     await verify.evaluate((element) => {
@@ -1854,13 +1921,8 @@ async function submitPaymentEobAdditionalAuthentication(page: Page, verify: Loca
     outcome = await waitForOutcome(30000);
   }
   if (outcome === "completed") return;
-
-  const visibleError = await page.locator(errorSelector).allTextContents().catch(() => []);
-  const errorText = visibleError.map((value) => value.replace(/\s+/g, " ").trim()).filter(Boolean).join(" ");
-  if (errorText) {
-    throw new Error(`Waystar rejected the configured verification answer for "${questionText || "unknown question"}": ${errorText}`);
-  }
-  throw new Error(`Waystar Verify action did not submit the additional authentication form for "${questionText || "unknown question"}".`);
+  if (outcome === "rejected") throw new Error("Waystar displayed an answer validation error.");
+  throw new Error("Waystar Verify action received no response after submission attempts.");
 }
 
 async function readAdditionalAuthQuestion(page: Page): Promise<string> {
@@ -2569,6 +2631,15 @@ async function clickAddCodeIfVisible(page: Page): Promise<void> {
 
 async function dismissWaystarDatePicker(page: Page): Promise<void> {
   await page.keyboard.press("Escape").catch(() => {});
+  await page.evaluate(() => {
+    const picker = document.querySelector<HTMLElement>("#ui-datepicker-div");
+    if (!picker || window.getComputedStyle(picker).display === "none") return;
+    const jquery = (window as typeof window & {
+      jQuery?: { datepicker?: { _hideDatepicker?: () => void } };
+    }).jQuery;
+    jquery?.datepicker?._hideDatepicker?.();
+    if (window.getComputedStyle(picker).display !== "none") picker.style.display = "none";
+  }).catch(() => {});
 }
 async function fillVerifiedText(page: Page, selector: string, value: string, label: string, compareAsDate = false): Promise<void> {
   console.log(`[DEBUG] fillVerifiedText: ${label} started, selector=${selector}`);
@@ -2731,7 +2802,7 @@ async function verifySelectedServiceType(page: Page, serviceTypeCode: string): P
   console.log(`[DEBUG] verifySelectedServiceType: ${serviceTypeCode} verified`);
 }
 
-async function ensureSelectedServiceType(page: Page, serviceTypeCode: string): Promise<void> {
+export async function ensureSelectedServiceType(page: Page, serviceTypeCode: string): Promise<void> {
   console.log(`[DEBUG] ensureSelectedServiceType: ${serviceTypeCode} started`);
   try {
     await verifySelectedServiceType(page, serviceTypeCode);
@@ -2739,7 +2810,7 @@ async function ensureSelectedServiceType(page: Page, serviceTypeCode: string): P
   } catch {
     console.log(`[DEBUG] ensureSelectedServiceType: ${serviceTypeCode} not selected, re-selecting`);
     await waitForBlockingOverlaysToClear(page, 30000);
-    await selectServiceTypeByValue(page, serviceTypeCode);
+    await selectServiceType(page, serviceTypeCode);
     await verifySelectedServiceType(page, serviceTypeCode);
     console.log(`[DEBUG] ensureSelectedServiceType: ${serviceTypeCode} re-selected successfully`);
   }
@@ -2773,7 +2844,7 @@ export async function verifyInquiryFieldsBeforeSubmit(
   if (!findWaystarServiceTypeOption([
     { value: snapshot.serviceTypeValue, label: snapshot.serviceTypeLabel },
   ], expected.serviceTypeCode)) {
-    missing.push(`serviceType=${snapshot.serviceTypeLabel || snapshot.serviceTypeValue || "blank"}`);
+    missing.push("serviceType");
   }
   // BayCare does not use Patient Lookup. Do not inspect its dropdown during verification.
   const patientLookupVisible = expected.skipPatientLookup
@@ -2783,7 +2854,7 @@ export async function verifyInquiryFieldsBeforeSubmit(
   if (!expected.skipPatientLookup && patientLookupVisible && (expected.patientLookupCode || expected.requireSubscriberLookup) && !findWaystarPatientLookupOption([
     { value: snapshot.patientLookupValue, label: snapshot.patientLookupLabel },
   ], expected.patientLookupCode ?? "10")) {
-    missing.push(`patientLookup=${snapshot.patientLookupLabel || snapshot.patientLookupValue || "blank"}`);
+    missing.push("patientLookup");
   }
   if (snapshot.memberId.trim() !== expected.memberId.trim()) {
     missing.push("Member ID changed or was cleared");

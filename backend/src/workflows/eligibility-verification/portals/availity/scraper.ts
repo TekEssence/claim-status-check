@@ -8,15 +8,21 @@ import { launchAvailityEligibilityBrowser } from "./browser";
 import {
   findAvailityEligibilityCredentialsForPayer,
   readAvailityEligibilityCredentialProfiles,
+  type AvailityEligibilityProjectId,
 } from "./credentials";
 import {
   AVAILITY_ORIGINAL_ROW_FIELD,
+  availityInputRowNumber,
+  findAvailityInputPayerName,
   readAvailityEligibilityInputRouting,
 } from "./input-routing";
 import { getAvailityEligibilityPayer } from "./payers/registry";
 import { parseEligibilityProjectId, scopeEligibilityInputFile } from "../../projects";
 import { getAvailityProjectConfig } from "./config/projects";
 import { runAvailityMemberSearch } from "./medrevenue/runner";
+import { getApexAvailityPayer } from "./apex";
+import { emptyApexResult } from "./apex-result";
+import { buildApexNotes, styleApexOutputHeaders } from "./apex-output";
 
 function requireFile(formData: FormData, key: string, label: string): File {
   const value = formData.get(key);
@@ -45,12 +51,12 @@ class AvailityCancellation extends Error {
   }
 }
 
-async function readOriginalRows(inputFile: File): Promise<Record<string, unknown>[]> {
+async function readOriginalRows(inputFile: File, apex: boolean): Promise<Record<string, unknown>[]> {
   const workbook = XLSX.read(await inputFile.arrayBuffer(), { type: "array" });
   const sheet = workbook.Sheets[workbook.SheetNames[0]];
   if (!sheet) return [];
   return XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: "", raw: false })
-    .map((row, index) => ({ ...row, [AVAILITY_ORIGINAL_ROW_FIELD]: index + 2 }));
+    .map((row, index) => ({ ...row, [AVAILITY_ORIGINAL_ROW_FIELD]: availityInputRowNumber(row, index, apex) }));
 }
 
 function buildMergedOutput(options: {
@@ -58,6 +64,7 @@ function buildMergedOutput(options: {
   completedRows: Record<string, unknown>[];
   rowUpdates: Map<number, Record<string, unknown>>;
   unprocessedError?: string;
+  apex?: boolean;
 }): Buffer {
   const completedByRow = new Map<number, Record<string, unknown>>();
   for (const row of options.completedRows) {
@@ -68,11 +75,18 @@ function buildMergedOutput(options: {
     const rowNumber = Number(original[AVAILITY_ORIGINAL_ROW_FIELD]);
     const completed = completedByRow.get(rowNumber);
     const update = options.rowUpdates.get(rowNumber);
-    const row = { ...(completed ?? original), ...(update ?? {}) };
+    const row = { ...(options.apex ? { ...original, ...emptyApexResult, ...completed } : completed ?? original), ...update };
     if (options.unprocessedError && !completed && !update) {
       row.Error = options.unprocessedError;
     }
     delete row[AVAILITY_ORIGINAL_ROW_FIELD];
+    if (options.apex) {
+      const notes = buildApexNotes(row, findAvailityInputPayerName(original));
+      const error = row.Error;
+      delete row.Error;
+      row.Notes = notes;
+      row.Error = error ?? "";
+    }
     return row;
   });
 
@@ -87,14 +101,26 @@ function translateRowIndex(localRowIndex: number, originalRows: number[]): numbe
     : localRowIndex;
 }
 
-export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityRunInput> {
+export function createAvailityEligibilityRunner() {
+  return createRunner(false);
+}
+
+export function createApexAvailityEligibilityRunner() {
+  return createRunner(true);
+}
+
+type AvailityRunInput = Omit<EligibilityRunInput, "projectId"> & { projectId: AvailityEligibilityProjectId };
+
+function createRunner(apex: boolean): AutomationRunner<AvailityRunInput> {
   return {
     workflowId: "eligibility-verification",
-    portalId: "availity",
-    name: "Availity Eligibility Verification",
+    portalId: apex ? "apex-availity" : "availity",
+    name: apex ? "Apex Availity Eligibility Verification" : "Availity Eligibility Verification",
     validateInput(input) {
       if (!(input instanceof FormData)) throw new Error("Availity eligibility input must be multipart form data.");
-      const projectId = parseEligibilityProjectId(input.get("projectId"));
+      const requestedProject = input.get("projectId");
+      if (apex && requestedProject !== "apex") throw new Error("Select the Apex project for Apex Availity.");
+      const projectId = apex ? "apex" : parseEligibilityProjectId(requestedProject);
       return {
         inputFile: requireFile(input, "inputFile", "Eligibility input file"),
         credentialFile: requireFile(input, "credentialFile", "Availity login file"),
@@ -102,12 +128,14 @@ export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityR
       };
     },
     async run(input, context) {
-      const projectConfig = getAvailityProjectConfig(input.projectId);
-      if (projectConfig.inquiryMode === "member-search") {
-        return runAvailityMemberSearch(input, context, projectConfig);
+      if (input.projectId !== "apex") {
+        const projectConfig = getAvailityProjectConfig(input.projectId);
+        if (projectConfig.inquiryMode === "member-search") {
+          return runAvailityMemberSearch({ ...input, projectId: input.projectId }, context, projectConfig);
+        }
       }
-      const scopedInputFile = await scopeEligibilityInputFile(input.inputFile, input.projectId);
-      const routing = await readAvailityEligibilityInputRouting(scopedInputFile);
+      const scopedInputFile = input.projectId === "apex" ? input.inputFile : await scopeEligibilityInputFile(input.inputFile, input.projectId);
+      const routing = await readAvailityEligibilityInputRouting(scopedInputFile, apex);
       const batches = routing.batches;
       const credentialProfiles = await readAvailityEligibilityCredentialProfiles(input.credentialFile, input.projectId);
       const log = async (message: string) => context.log({
@@ -120,7 +148,7 @@ export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityR
       let activeLoginIdentity: string | null = null;
       let activePayerName = "Not started";
       let stage = "input routing";
-      const originalRows = await readOriginalRows(scopedInputFile);
+      const originalRows = await readOriginalRows(scopedInputFile, apex);
       const totalRows = originalRows.length;
       const mergedOutputRows: Record<string, unknown>[] = [];
       const rowUpdates = new Map<number, Record<string, unknown>>();
@@ -132,7 +160,8 @@ export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityR
       const safeJobId = context.jobId.replace(/[^a-zA-Z0-9_-]+/g, "_");
       const backupDirectory = path.join(process.cwd(), "data", "outputs", "availity", safeJobId);
       fs.mkdirSync(backupDirectory, { recursive: true });
-      const backupOutputPath = path.join(backupDirectory, "availity-eligibility-output-latest.xlsx");
+      const outputName = apex ? "apex-availity-eligibility-output" : "availity-eligibility-output";
+      const backupOutputPath = path.join(backupDirectory, `${outputName}-latest.xlsx`);
       let lastBackupError = "";
 
       const persistBackupOutput = (unprocessedError = "Pending - not processed"): Buffer => {
@@ -141,6 +170,7 @@ export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityR
           completedRows: mergedOutputRows,
           rowUpdates,
           unprocessedError,
+          apex,
         });
         const temporaryPath = `${backupOutputPath}.tmp`;
         try {
@@ -164,10 +194,18 @@ export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityR
 
       const emitFinalOutput = async (unprocessedError?: string) => {
         if (finalOutputEmitted) return;
-        const output = persistBackupOutput(unprocessedError || "");
+        const rawOutput = persistBackupOutput(unprocessedError || "");
+        const output = apex ? await styleApexOutputHeaders(rawOutput) : rawOutput;
+        if (apex) {
+          try {
+            fs.writeFileSync(backupOutputPath, output);
+          } catch (error) {
+            lastBackupError = error instanceof Error ? error.message : String(error);
+          }
+        }
         await context.emit({
           type: "file_download",
-          filename: "availity-eligibility-output.xlsx",
+          filename: `${outputName}.xlsx`,
           mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
           base64: output.toString("base64"),
         });
@@ -178,7 +216,7 @@ export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityR
         persistBackupOutput();
         await context.log({
           level: "info",
-          message: `Eligibility project selected: ${input.projectId === "minimax" ? "Minimax" : "MedRevenue"}.`,
+          message: `Eligibility project selected: ${apex ? "Apex" : input.projectId === "minimax" ? "Minimax" : "MedRevenue"}.`,
           eventName: "eligibility_project_selected",
           meta: { projectId: input.projectId },
         });
@@ -204,7 +242,7 @@ export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityR
 
         for (const batch of batches) {
           if (context.isCancelled?.()) throw new AvailityCancellation();
-          const payer = getAvailityEligibilityPayer(batch.payerId);
+          const payer = apex ? getApexAvailityPayer(batch.payerId) : getAvailityEligibilityPayer(batch.payerId);
           activePayerName = batch.payerId;
           const credentials = findAvailityEligibilityCredentialsForPayer(
             credentialProfiles,
@@ -228,7 +266,7 @@ export function createAvailityEligibilityRunner(): AutomationRunner<EligibilityR
             const loginPage = session.context.pages()[0] ?? await session.context.newPage();
             loginPage.setDefaultTimeout(Number(process.env.PORTAL_AVAILITY_ELIGIBILITY_DEFAULT_TIMEOUT_MS || 30_000));
             loginPage.setDefaultNavigationTimeout(Number(process.env.PORTAL_AVAILITY_ELIGIBILITY_NAVIGATION_TIMEOUT_MS || 45_000));
-            await authenticateAvailityEligibility(loginPage, credentials);
+            await authenticateAvailityEligibility(loginPage, credentials, apex);
             activeLoginIdentity = loginIdentity;
             await context.log({
               level: "info",

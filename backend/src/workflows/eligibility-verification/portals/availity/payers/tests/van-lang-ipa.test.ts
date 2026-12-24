@@ -90,6 +90,31 @@ test("recognizes a loaded Wellpoint result that uses Active Coverage instead of 
   assert.equal(parseAvailitySnapshotBasics(text).coverageStatus, "Active");
 });
 
+test("reads Wellpoint Plan Date range when the current-plan label is absent", () => {
+  const result = parseAvailitySnapshotBasics(`
+    Health Benefit Plan Coverage - 30
+    Active Coverage
+    Plan / Product: TX H8849-009-000 WELLPOINT SELECT (HMO-POS) RISK
+    Plan Date
+    Mar 1, 2026 - Dec 31, 2026
+  `);
+  assert.equal(result.effectiveDate, "Mar 1, 2026");
+  assert.equal(result.endDate, "Dec 31, 2026");
+});
+
+test("uses coverage benefit dates when Wellpoint omits plan dates", () => {
+  const result = parseAvailitySnapshotBasics(`
+    Health Benefit Plan Coverage - 30
+    Active Coverage
+    Insurance Type: Medicare Primary
+    Plan / Product: TX H2593 WELLPOINT
+    Benefit Start Date: 03/01/2026
+    Benefit End Date: 12/31/2026
+  `);
+  assert.equal(result.effectiveDate, "03/01/2026");
+  assert.equal(result.endDate, "12/31/2026");
+});
+
 test("uses Year to Date for Van Lang deductible met and out-of-pocket met", () => {
   const result = parseAvailityVanLangIpaBenefits(`
     Health Benefit Plan Coverage - 30

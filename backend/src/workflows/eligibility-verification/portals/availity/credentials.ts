@@ -1,6 +1,8 @@
 import ExcelJS from "exceljs";
 import { credentialProjectMatches, type EligibilityProjectId } from "../../projects";
 
+export type AvailityEligibilityProjectId = EligibilityProjectId | "apex";
+
 export type AvailityEligibilityCredentials = {
   payer?: string;
   loginUrl: string;
@@ -34,7 +36,7 @@ function findValue(row: Record<string, string>, aliases: string[]): string {
 
 export async function readAvailityEligibilityCredentialProfiles(
   credentialFile: File,
-  projectId: EligibilityProjectId = "minimax",
+  projectId: AvailityEligibilityProjectId = "minimax",
 ): Promise<AvailityEligibilityCredentials[]> {
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(await credentialFile.arrayBuffer());
@@ -57,8 +59,11 @@ export async function readAvailityEligibilityCredentialProfiles(
 
     const project = findValue(row, ["Project"]);
     const portal = findValue(row, ["Portal"]);
+    const matchingProject = projectId === "apex"
+      ? normalizeAlias(project) === "apex"
+      : credentialProjectMatches(projectId, project);
     if (
-      !credentialProjectMatches(projectId, project)
+      !matchingProject
       || portal.toLowerCase() !== AVAILITY_ELIGIBILITY_PORTAL
     ) continue;
 
@@ -93,6 +98,9 @@ export async function readAvailityEligibilityCredentialProfiles(
   if (profiles.length) return profiles;
   if (projectId === "medrevenue" && medRevenueMissingFields.length) {
     throw new Error(`MedRevenue Availity project and portal matched, but the login workbook is missing ${medRevenueMissingFields.join("; ")}.`);
+  }
+  if (projectId === "apex") {
+    throw new Error("Missing Apex Availity login details. Add an Apex project row with Availity, Link, Username, Password, and Secret Key.");
   }
   throw new Error(
     `Missing ${projectId === "minimax" ? "Minimax/TPM" : "MedRevenue"} Availity login details. The credential workbook Project column must match the selected project.`,

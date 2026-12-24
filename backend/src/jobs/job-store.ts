@@ -14,7 +14,10 @@ export type {
 
 const TERMINAL_JOB_TTL_MS = 30 * 60 * 1000;
 
-const jobs = new Map<string, ScrapeJob>();
+const runtime = globalThis as typeof globalThis & { localScrapeJobs?: Map<string, ScrapeJob> };
+const jobs = process.env.NODE_ENV === "development"
+  ? (runtime.localScrapeJobs ??= new Map<string, ScrapeJob>())
+  : new Map<string, ScrapeJob>();
 const emitListeners = new Set<(jobId: string, data: StreamEvent, job: ScrapeJob) => void>();
 
 function isTerminalStatus(status: ScrapeJobStatus): boolean {
@@ -99,7 +102,7 @@ export function emitScrapeJobEvent(jobId: string, data: StreamEvent): void {
       job.totalRows = data.total;
     }
   }
-  if (data.type === "done" && job.status !== "cancelled") {
+  if (data.type === "done" && !isTerminalStatus(job.status)) {
     job.status = "done";
   }
   if (data.type === "error") {

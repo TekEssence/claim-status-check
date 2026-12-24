@@ -1,14 +1,13 @@
 ﻿import type { Browser, BrowserContext, Page } from "playwright-core";
-import { readFile } from "node:fs/promises";
 import { launchAutomationBrowser } from "@/backend/src/core/browser";
 import { closeAutomationResources } from "@/backend/src/core/runtime-config";
-import { saveScreenshotForJob } from "@/backend/src/core/screenshots";
 import type { AutomationRunner } from "../../../types";
 import type { EligibilityInputRow, EligibilityResult, EligibilityRunInput } from "../../types";
 import { findWaystarCredentialsForPayer, readWaystarCredentialProfiles } from "./credentials";
 import { readWaystarEligibilityWorkbook } from "./input";
 import { getWaystarPayer } from "./payer-registry";
 import { loginToWaystar, submitWaystarInquiry } from "./portal";
+import { captureWaystarLoginErrorScreenshot } from "./login-diagnostics";
 import { buildWaystarOutputWorkbook, formatWaystarCoverageStatus, formatWaystarInsuranceType, sanitizeWaystarErrorMessage } from "./output";
 import { createEligibilityServiceSnapshots } from "../../partial-output";
 import { parseEligibilityProjectId, scopeEligibilityInputFile } from "../../projects";
@@ -73,7 +72,7 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
           level: "warn",
           message: `${routing.unsupportedRows.length} row(s) have an empty or unsupported insurance name.`,
           eventName: "eligibility_unsupported_payer",
-          meta: { rows: routing.unsupportedRows },
+          meta: { rowIndices: routing.unsupportedRows.map((row) => row.rowIndex) },
         });
       }
       let completed = routing.unsupportedRows.length;
@@ -170,7 +169,7 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
               browser = session.browser;
               browserContext = session.context;
               page = await browserContext.newPage();
-              await loginToWaystar(page, credentials);
+              await loginToWaystar(page, credentials, { robustAdditionalAuthentication: true });
               activeLoginIdentity = loginIdentity;
               await context.log({
                 level: "info",
@@ -238,7 +237,7 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                     const payerResponse = describePayerError(result);
                     await context.log({
                       level: "warn",
-                      message: `${payer.name} eligibility row ${row.originalIndex} returned ${payerResponse}. Retrying with Look Up By option ${lookupCode}.`,
+                      message: `${payer.name} eligibility row ${row.originalIndex} needs a different lookup. Retrying with Look Up By option ${lookupCode}.`,
                       rowIndex: row.originalIndex,
                       eventName: "eligibility_row_retry_medicare_lookup",
                       meta: { lookupCode },
@@ -271,7 +270,7 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   const payerResponse = describePayerError(result);
                   await context.log({
                     level: "warn",
-                    message: `${payer.name} eligibility row ${row.originalIndex} returned ${payerResponse}. Waiting and retrying the verified inquiry once.`,
+                    message: `${payer.name} eligibility row ${row.originalIndex} needs another response attempt. Waiting and retrying the verified inquiry once.`,
                     rowIndex: row.originalIndex,
                     eventName: "eligibility_row_retry_failed_at_payer",
                   });
@@ -314,7 +313,7 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   const section = payer.id === "umr" ? "Other Coverage Information" : "Subscriber Coverage Information";
                   await context.log({ level: "warn", eventName: "eligibility_effective_date_missing", rowIndex: row.originalIndex,
                     message: `${payer.name} row ${row.originalIndex}: response extraction could not read ${label}; Eff Date remains blank. Please retain this row's portal response for inspection.` });
-                  errorReportLines.push(`${payer.name} row ${row.originalIndex}: ${label} was not captured from ${section}; Eff Date is blank. ${payload.effectiveDateDiagnostic ?? ""}`);
+                  errorReportLines.push(`${payer.name} row ${row.originalIndex}: ${label} was not captured from ${section}; Eff Date is blank.`);
                 }
                 results.set(row.originalIndex, result);
                 await context.emit({
@@ -501,32 +500,22 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
                   continue;
                 }
                 failureCount += 1;
+                const safeMessage = safeWaystarDiagnostic(message);
                 await context.log({
                   level: "error",
-                  message: `${payer.name} eligibility row ${row.originalIndex} failed; no eligibility data was extracted. Reason: ${message}`,
+                  message: `${payer.name} eligibility row ${row.originalIndex} failed; no eligibility data was extracted. Reason: ${safeMessage}`,
                   rowIndex: row.originalIndex,
                   eventName: "eligibility_row_failed",
                 });
                 errorReportLines.push(
-                  `${payer.name} row ${row.originalIndex}: no eligibility data was fetched because the row failed: ${message}`,
+                  `${payer.name} row ${row.originalIndex}: no eligibility data was fetched because the row failed: ${safeMessage}`,
                 );
-                rowErrors.set(row.originalIndex, message);
+                rowErrors.set(row.originalIndex, safeMessage);
                 await context.emit({
                   type: "eligibility_waystar_result",
                   rowIndex: row.originalIndex,
-                  update: toWaystarLiveError(payer.name, row, message),
+                  update: toWaystarLiveError(payer.name, row, safeMessage),
                 });
-                const artifact = await saveRowScreenshot(context.jobId, page, row.originalIndex);
-                if (artifact) {
-                  await context.emit({
-                    type: "error_screenshot",
-                    index: row.originalIndex,
-                    filename: `waystar-eligibility-row-${row.originalIndex}.jpg`,
-                    path: artifact.path,
-                    image: artifact.image,
-                    mimeType: "image/jpeg",
-                  });
-                }
               }
 
               completed = Math.min(completed + 1, routing.totalRows);
@@ -537,29 +526,36 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Waystar payer login failed.";
+            const safeMessage = safeWaystarDiagnostic(message);
             const unresolvedRows = Array.from(
               new Map(batch.rows.map((row) => [row.originalIndex, row])).values(),
             ).filter((row) => !results.has(row.originalIndex) && !rowErrors.has(row.originalIndex));
             failureCount += unresolvedRows.length;
             completed = Math.min(completed + unresolvedRows.length, routing.totalRows);
             for (const row of unresolvedRows) {
-              rowErrors.set(row.originalIndex, message);
+              rowErrors.set(row.originalIndex, safeMessage);
               await context.emit({
                 type: "eligibility_waystar_result",
                 rowIndex: row.originalIndex,
-                update: toWaystarLiveError(payer.name, row, message),
+                update: toWaystarLiveError(payer.name, row, safeMessage),
               });
             }
-            errorReportLines.push(`${payer.name}: batch failed before row processing: ${message}`);
+            errorReportLines.push(`${payer.name}: batch failed before row processing: ${safeMessage}`);
             await context.log({
               level: "error",
-              message: `${payer.name} batch failed before row processing: ${message}`,
+              message: `${payer.name} batch failed before row processing: ${safeMessage}`,
               eventName: "eligibility_payer_batch_failed",
               meta: { payerId: payer.id },
             });
-            const artifact = page ? await saveRowScreenshot(context.jobId, page, -1) : null;
-            if (artifact) {
-              await context.emit({ type: "error_screenshot", index: -1, filename: `waystar-${payer.id}-login-error.jpg`, path: artifact.path, image: artifact.image, mimeType: "image/jpeg" });
+            const loginScreenshot = page ? await captureWaystarLoginErrorScreenshot(page) : null;
+            if (loginScreenshot) {
+              await context.emit({
+                type: "error_screenshot",
+                index: -1,
+                filename: `waystar-${payer.id}-authentication-error.jpg`,
+                image: loginScreenshot.toString("base64"),
+                mimeType: "image/jpeg",
+              });
             }
             await context.emit({ type: "progress", completed: Math.min(completed, routing.totalRows), total: routing.totalRows });
             await publishSnapshot();
@@ -629,7 +625,7 @@ export function createWaystarRunner(): AutomationRunner<EligibilityRunInput> {
             base64: Buffer.from(report, "utf8").toString("base64"),
           });
           if (failureCount > 0 && !cancelled) {
-            throw new Error(`Eligibility verification finished with ${failureCount} failed or unsupported row(s). Review the errors and screenshots below.`);
+            throw new Error(`Eligibility verification finished with ${failureCount} failed or unsupported row(s). Review the errors below.`);
           }
         }
       } finally {
@@ -938,6 +934,38 @@ function isWaystarSessionLoginError(message: string): boolean {
   return message.toLowerCase().includes("waystar session returned to the login page");
 }
 
+export function safeWaystarDiagnostic(message: string): string {
+  const normalized = message.toLowerCase();
+  if (normalized.includes("opened a browser challenge")) return "Waystar opened a browser challenge after login.";
+  if (normalized.includes("opened an access denied page")) return "Waystar opened an access denied page after login.";
+  if (normalized.includes("returned to the login form")) return "Waystar returned to the login form after sign in.";
+  if (normalized.includes("remained on the profile update page")) return "Waystar remained on the profile update page after login.";
+  if (normalized.includes("remained on the additional authentication page")) return "Waystar remained on the additional authentication page after Verify.";
+  if (normalized.includes("home opened but eligibility navigation")) return "Waystar home opened but Eligibility navigation was unavailable.";
+  if (normalized.includes("opened an unrecognized page")) return "Waystar opened an unrecognized page after login.";
+  if (normalized.includes("additional authentication question is not configured")) return "Waystar security question has no configured answer.";
+  if (normalized.includes("trust this device option remained selected")) return "Waystar Trust this device option could not be cleared.";
+  if (normalized.includes("rejected the configured verification answer")) return "Waystar rejected the configured verification answer.";
+  if (normalized.includes("displayed an answer validation error")) return "Waystar displayed an answer validation error.";
+  if (normalized.includes("verify action received no response")) return "Waystar Verify action received no response.";
+  if (normalized.includes("verify action did not become enabled")) return "Waystar Verify action did not become enabled.";
+  if (normalized.includes("#btnverify") || normalized.includes("#verifybutton")) return "Waystar Verify button was unavailable.";
+  if (normalized.includes("verification answer is empty")) return "Waystar configured verification answer is empty.";
+  if (normalized.includes("verification answer field did not retain")) return "Waystar verification answer field changed the entered text.";
+  if (normalized.includes("verification answer") && normalized.includes("did not fill correctly")) return "Waystar verification answer field did not accept input.";
+  if (normalized.includes("did not show the additional authentication page")) return "Waystar did not open an authentication page after login.";
+  if (normalized.includes("#ddlstccode") || normalized.includes("service type")) return "Waystar Service Type selection failed.";
+  if (normalized.includes("#submitinquiry") || normalized.includes("submit inquiry")) return "Waystar Submit Inquiry action failed.";
+  if (normalized.includes("#sbrid") || normalized.includes("member id")) return "Waystar Member ID entry failed.";
+  if (normalized.includes("#dob") || normalized.includes("date of birth")) return "Waystar Date of Birth entry failed.";
+  if (normalized.includes("#fname") || normalized.includes("first name")) return "Waystar First Name entry failed.";
+  if (normalized.includes("#lname") || normalized.includes("last name")) return "Waystar Last Name entry failed.";
+  if (normalized.includes("authentication") || normalized.includes("verification answer")) return "Waystar authentication failed.";
+  if (normalized.includes("payer")) return "Waystar payer selection or response failed.";
+  if (normalized.includes("timeout") || normalized.includes("timed out")) return "Waystar eligibility step timed out.";
+  return "Waystar eligibility step failed.";
+}
+
 async function closeWaystarInquiryWindows(page: Page): Promise<void> {
   const secondaryPages = page.context().pages().filter((candidate) => candidate !== page && !candidate.isClosed());
   await Promise.all(secondaryPages.map((candidate) => candidate.close().catch(() => {})));
@@ -948,7 +976,7 @@ async function recoverWaystarSession(page: Page, credentials: Parameters<typeof 
   }
 
   await closeWaystarInquiryWindows(page);
-  await loginToWaystar(page, credentials);
+  await loginToWaystar(page, credentials, { robustAdditionalAuthentication: true });
 }
 export function isWaystarInquiryTimeout(message: string): boolean {
   const normalized = message.toLowerCase();
@@ -985,19 +1013,4 @@ function ensureRequiredFields(row: EligibilityInputRow, requiredFields: string[]
     throw new Error(`Missing required eligibility fields: ${missingFields.join(", ")}.`);
   }
 }
-
-async function saveRowScreenshot(jobId: string, page: Page, rowIndex: number): Promise<{ path: string; image: string } | null> {
-  try {
-    const path = await saveScreenshotForJob({
-      jobId,
-      page,
-      filename: `waystar-eligibility-row-${rowIndex}.jpg`,
-    });
-    const image = (await readFile(path)).toString("base64");
-    return { path, image };
-  } catch {
-    return null;
-  }
-}
-
 

@@ -324,6 +324,7 @@ function isStaleFingerprint(fingerprint: string, now = Date.now()): boolean {
 }
 
 async function enterSearch(page: Page, row: UhcInputRow): Promise<void> {
+  await closeNoPolicyDisclaimer(page);
   const member = await firstVisibleLocator(page, SELECTORS.memberId, 60_000, "Member ID field");
   const dob = await firstVisibleLocator(page, SELECTORS.dateOfBirth, 60_000, "date of birth field");
   await typeSearchValue(page, member, row.memberId, 120);
@@ -336,128 +337,6 @@ async function enterSearch(page: Page, row: UhcInputRow): Promise<void> {
   await markStale(page);
   await submit.click();
   await page.waitForTimeout(1_000);
-}
-
-/**
- * Validates UHC eligibility result cards and clicks the Select button
- * on the unique card where all three conditions are met:
- *   - Member ID matches the input row's member ID (trimmed, case-insensitive)
- *   - Coverage Type is one of: Medical, HMO, Health Benefits
- *   - Plan Type is exactly "Medicare Primary"
- *
- * If exactly one card matches, clicks that card's Select button and returns true.
- * If no cards match, logs a message and returns false.
- * If multiple cards match, reports ambiguity and returns false without clicking any button.
- *
- * @returns true if a unique matching card was found and selected, false otherwise.
- */
-async function validateAndSelectUhcRow(page: Page, row: UhcInputRow, context: AutomationContext): Promise<boolean> {
-  // Scroll down to ensure plan cards are visible (they may render below the fold)
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(500); // Allow any lazy-loaded content to render
-
-  // Find all eligibility result cards on the page
-  const cardClass = 'abyss-c-PJLV abyss-c-PJLV-ikfWlwY-css abyss-box-root';
-  const cards = page.locator(cardClass);
-  const cardCount = await cards.count();
-
-  if (cardCount === 0) {
-    await context.log({ level: "warn", message: `Row ${row.worksheetRow}: No eligibility result cards found on the page.`, rowIndex: row.worksheetRow, eventName: "eligibility_uhc_no_cards_found" });
-    await context.emit({ type: "eligibility_uhc_result", rowIndex: row.worksheetRow, update: { Error: "No eligibility result cards found." } });
-    return false;
-  }
-
-  // Label span class that identifies field labels
-  const LABEL_CLASS = 'abyss-c-PJLV abyss-c-PJLV-ieprGXN-css abyss-text-root';
-  const VALUE_CLASS = 'abyss-c-PJLV abyss-c-PJLV-iiXMgHe-css abyss-text-root';
-
-  // Collect all cards that pass all three validation conditions
-  const matchingCards: { card: Locator; cardIdx: number }[] = [];
-
-  // Normalize the input member ID once for comparison
-  const normalizedInputMemberId = row.memberId.trim().toLowerCase();
-
-  // Allowed coverage types (normalized to lowercase)
-  const allowedCoverageTypes = new Set(["medical", "hmo", "health benefits"]);
-
-  // Try each card and collect those that pass all validations
-  for (let cardIdx = 0; cardIdx < cardCount; cardIdx += 1) {
-    const card = cards.nth(cardIdx);
-
-    // Extract label-value pairs from this card
-    const labelSpans = card.locator(LABEL_CLASS);
-    const valueSpans = card.locator(VALUE_CLASS);
-    const spanCount = await valueSpans.count();
-
-    let cardCoverageType = "";
-    let cardPlanType = "";
-    let cardMemberId = "";
-
-    // Read all label-value pairs from this card
-    for (let i = 0; i < spanCount; i += 1) {
-      const labelText = await labelSpans.nth(i).innerText({ timeout: 2_000 });
-      const labelTrimmed = labelText.trim();
-      const valueText = await valueSpans.nth(i).innerText({ timeout: 2_000 });
-      const valueTrimmed = valueText.trim();
-
-      // Identify the field by its label and capture the value
-      // Supports optional trailing colon on label: "Coverage Type:" or "Coverage Type"
-      if (/^Coverage Type:?$/i.test(labelTrimmed)) {
-        cardCoverageType = valueTrimmed;
-      } else if (/^Plan Type:?$/i.test(labelTrimmed)) {
-        cardPlanType = valueTrimmed;
-      } else if (/^Member ID:?$/i.test(labelTrimmed)) {
-        cardMemberId = valueTrimmed;
-      }
-    }
-
-    // Normalize card values for comparison
-    const normalizedCardMemberId = cardMemberId.trim().toLowerCase();
-    const normalizedCardCoverageType = cardCoverageType.trim().toLowerCase();
-    const normalizedCardPlanType = cardPlanType.trim().toLowerCase();
-
-    // Check all three conditions
-    const coverageValid = allowedCoverageTypes.has(normalizedCardCoverageType);
-    const planTypeValid = normalizedCardPlanType === "medicare primary";
-    const memberIdValid = normalizedCardMemberId === normalizedInputMemberId;
-
-    if (coverageValid && planTypeValid && memberIdValid) {
-      matchingCards.push({ card, cardIdx: cardIdx + 1 }); // Use 1-based index for logging
-    }
-  }
-
-  // Decide action based on number of matching cards
-  if (matchingCards.length === 1) {
-    // Exactly one card matches - click its Select button
-    const { card } = matchingCards[0];
-    const selectButton = card.locator('button:has-text("Select")').first();
-    const selectButtonCount = await selectButton.count();
-    if (selectButtonCount === 0) {
-      await context.log({ level: "warn", message: `Row ${row.worksheetRow} Matching card Select button not found.`, rowIndex: row.worksheetRow, eventName: "eligibility_uhc_select_button_not_found" });
-      await context.emit({ type: "eligibility_uhc_result", rowIndex: row.worksheetRow, update: { Error: "Select button not found on matching card." } });
-      return false;
-    }
-
-    await selectButton.scrollIntoViewIfNeeded().catch(() => {});
-    await selectButton.waitFor({ state: "visible", timeout: 20_000 });
-    await selectButton.click({ timeout: 5_000 });
-
-    await page.waitForTimeout(1_000); // allow the selection to settle
-
-    await context.log({ level: "info", message: `Row ${row.worksheetRow}: Unique matching card found (Card ${matchingCards[0].cardIdx}). Select button clicked.`, rowIndex: row.worksheetRow, eventName: "eligibility_uhc_selection_passed" });
-    await context.emit({ type: "eligibility_uhc_result", rowIndex: row.worksheetRow, update: { Selection: "Passed" } });
-    return true;
-  } else if (matchingCards.length === 0) {
-    // No cards match - log and return false without clicking
-    await context.log({ level: "warn", message: `Row ${row.worksheetRow}: No eligibility result cards matched the validation criteria (Member ID, Coverage Type, Plan Type).`, rowIndex: row.worksheetRow, eventName: "eligibility_uhc_no_matching_card" });
-    await context.emit({ type: "eligibility_uhc_result", rowIndex: row.worksheetRow, update: { Error: "No matching eligibility result card found." } });
-    return false;
-  } else {
-    // Multiple cards match - report ambiguity, do not click any button
-    await context.log({ level: "warn", message: `Row ${row.worksheetRow}: Ambiguity - ${matchingCards.length} cards matched the validation criteria. Selection aborted.`, rowIndex: row.worksheetRow, eventName: "eligibility_uhc_ambiguous_match" });
-    await context.emit({ type: "eligibility_uhc_result", rowIndex: row.worksheetRow, update: { Error: `${matchingCards.length} matching cards found - selection ambiguous.` } });
-    return false;
-  }
 }
 
 async function firstVisibleLocator(
@@ -760,6 +639,7 @@ async function visibleNewSearchButton(page: Page, timeout = 60_000): Promise<Loc
 }
 
 async function openNewSearchForm(page: Page): Promise<void> {
+  await closeNoPolicyDisclaimer(page);
   // A failed lookup can leave UHC on the search form already. In that state there
   // is no New Search button, so waiting for one prevents every later row running.
   if (await hasVisibleSearchForm(page)) return;
@@ -870,6 +750,7 @@ class UhcCancellation extends Error {}
 
 async function waitForFreshResult(
   page: Page,
+  memberId: string,
   isCancelled?: () => boolean,
   timeout = 65_000,
 ): Promise<void> {
@@ -881,10 +762,16 @@ async function waitForFreshResult(
   while (Date.now() < deadline) {
     if (isCancelled?.()) throw new UhcCancellation("UHC eligibility cancellation requested.");
 
+    if (await visibleNoPolicyDisclaimer(page)) {
+      await closeNoPolicyDisclaimer(page);
+      throw new Error(`NO_POLICIES: No policy was found for the searched dates of service for Member ID "${memberId}".`);
+    }
     const portalError = await visiblePortalError(page);
     if (portalError) throw new Error(portalError);
 
     const formVisible = await hasVisibleSearchForm(page);
+    const urlMemberId = readUrlPayload(page.url()).memberId;
+    const currentMember = !!urlMemberId && sameMember(urlMemberId, memberId);
 
     // Scan page + all frames: detectLandingPage and readDetailsPlanType both
     // accept plan-type/policy rendered inside a frame, so stability must too.
@@ -915,7 +802,7 @@ async function waitForFreshResult(
       if (policyVisible && planTypeVisible) break;
     }
 
-    const isStable = !formVisible && (policyVisible || planTypeVisible);
+    const isStable = !formVisible && (!urlMemberId || currentMember) && (policyVisible || planTypeVisible);
 
     // A previous row's details panel can satisfy these signals on its own.
     // Ignore it until the content has actually changed.
@@ -1009,9 +896,11 @@ async function waitForFreshResult(
     if (policyVisible && planTypeVisible) break;
   }
   await page.screenshot({ path: "waitForFreshResult-timeout.png", fullPage: true }).catch(() => {});
+  const urlMemberId = readUrlPayload(page.url()).memberId;
   throw new Error(
     `The UHC search form did not transition to a stable eligibility result page. ` +
     `formVisible=${formVisible} policyVisible=${policyVisible} planTypeVisible=${planTypeVisible} ` +
+    `urlMemberMatches=${!!urlMemberId && sameMember(urlMemberId, memberId)} ` +
     `stableReads=${stableReads} frames=${frameCount} url=${page.url()}`
   );
 }
@@ -1066,9 +955,14 @@ async function searchAndExtractUhcRow(
   let ctx: Page | Frame = page;
 
   if (landing === "no-policies") {
-    console.log(`No policies available for Member ID "${row.memberId}".`);
-    await closeNoPolicyModal(page);
-    throw new Error(`NO_POLICIES: No policies available for Member ID "${row.memberId}".`);
+    const dateDisclaimer = !!await visibleNoPolicyDisclaimer(page);
+    if (dateDisclaimer) await closeNoPolicyDisclaimer(page);
+    else await closeNoPolicyModal(page);
+    const reason = dateDisclaimer
+      ? `No policy was found for the searched dates of service for Member ID "${row.memberId}".`
+      : `No policies available for Member ID "${row.memberId}".`;
+    console.log(reason);
+    throw new Error(`NO_POLICIES: ${reason}`);
   }
 
   if (landing === "results") {
@@ -1082,12 +976,13 @@ async function searchAndExtractUhcRow(
     ctx = policyResult.ctx;
   } else {
     console.log("[searchAndExtractUhcRow] Landed on Eligibility Details page, skipping selectPolicy");
-    await waitForFreshResult(page, isCancelled);
+    await waitForFreshResult(page, row.memberId, isCancelled);
 
-    // Check Plan Type on details page - allow Medicaid as fallback
+    // UHC can label an EPO product as Commercial under Plan Type.
     const planType = await readDetailsPlanType(page);
-    console.log(`[searchAndExtractUhcRow] Details page Plan Type: "${planType}"`);
-    if (!isAllowedPlanType(planType) && !isMedicaidPlanType(planType)) {
+    const product = await readDetailsProduct(page);
+    console.log(`[searchAndExtractUhcRow] Details page Plan Type: "${planType}", Product: "${product}"`);
+    if (!isAllowedDetailsPlan(planType, product)) {
       console.log(`No matching policy found for Member ID "${row.memberId}".`);
       throw new Error(`NO_MATCHING_PLAN_TYPE: Plan Type "${planType}" not in allowed list for Member ID "${row.memberId}".`);
     }
@@ -1168,10 +1063,53 @@ async function readDetailsPlanType(page: Page, timeoutMs = 20_000): Promise<stri
   throw new Error("Plan Type not found on eligibility details page");
 }
 
+export function isAllowedDetailsPlan(planType: string, product: string): boolean {
+  return isAllowedPlanType(planType)
+    || isMedicaidPlanType(planType)
+    || (/^commercial$/i.test(planType.trim()) && isAllowedPlanType(product));
+}
+
+async function readDetailsProduct(page: Page): Promise<string> {
+  for (const ctx of pageAndFrames(page)) {
+    const labels = ctx.getByText(/^Product$/i);
+    const count = await labels.count().catch(() => 0);
+    for (let index = 0; index < count; index += 1) {
+      const label = labels.nth(index);
+      if (!await label.isVisible().catch(() => false)) continue;
+      const value = await label.evaluate((el) => {
+        const sibling = el.nextElementSibling?.textContent?.trim();
+        if (sibling) return sibling;
+        return el.parentElement?.textContent?.replace(/^\s*Product\s*/i, "").trim() ?? "";
+      }).catch(() => "");
+      if (value) return value;
+    }
+  }
+  return "";
+}
+
 /**
  * Text shown in the "No policies available for this member" modal.
  */
 const NO_POLICY_TEXT = /No policies available for this member/i;
+const NO_POLICY_DISCLAIMER_TEXT = /unable to find a policy for the searched dates of service/i;
+
+async function visibleNoPolicyDisclaimer(page: Page): Promise<Locator | null> {
+  const dialogs = page.locator("[role='dialog'], [aria-modal='true'], .abyss-modal-overlay")
+    .filter({ hasText: NO_POLICY_DISCLAIMER_TEXT });
+  const count = await dialogs.count().catch(() => 0);
+  for (let index = 0; index < count; index += 1) {
+    const dialog = dialogs.nth(index);
+    if (await dialog.isVisible().catch(() => false)) return dialog;
+  }
+  return null;
+}
+
+async function closeNoPolicyDisclaimer(page: Page): Promise<void> {
+  const dialog = await visibleNoPolicyDisclaimer(page);
+  if (!dialog) return;
+  await dialog.getByRole("button", { name: /new search/i }).first().click({ timeout: 10_000 });
+  await dialog.waitFor({ state: "hidden", timeout: 10_000 });
+}
 
 /**
  * Normalizes an ID by stripping non-alphanumerics and leading zeros.
@@ -1198,17 +1136,22 @@ function sameMember(a?: string, b?: string): boolean {
 
 /**
  * Extracts memberId from URL payload (hash or query).
- * Expected format: #/eligibility/search-results?memberId=... or similar.
+ * Supports query parameters and the base64 payload in #/eligibility/<payload>.
  */
-function readUrlPayload(url: string): { memberId?: string } {
+export function readUrlPayload(url: string): { memberId?: string } {
   try {
     const hashIndex = url.indexOf("#");
     const searchPart = hashIndex >= 0 ? url.slice(hashIndex + 1) : url;
     const queryIndex = searchPart.indexOf("?");
-    if (queryIndex < 0) return {};
-    const params = new URLSearchParams(searchPart.slice(queryIndex + 1));
-    const memberId = params.get("memberId") ?? params.get("member_id") ?? params.get("id");
-    return { memberId: memberId ?? undefined };
+    if (queryIndex >= 0) {
+      const params = new URLSearchParams(searchPart.slice(queryIndex + 1));
+      const memberId = params.get("memberId") ?? params.get("member_id") ?? params.get("id");
+      if (memberId) return { memberId };
+    }
+    const encoded = searchPart.match(/^\/eligibility\/([A-Za-z0-9_-]+={0,2})(?:\?|$)/)?.[1];
+    if (!encoded) return {};
+    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as { memberId?: unknown };
+    return { memberId: typeof payload.memberId === "string" ? payload.memberId : undefined };
   } catch {
     return {};
   }
@@ -1308,7 +1251,6 @@ async function detectLandingPage(page: Page, timeoutMs = 35_000, memberId?: stri
     let modal = false;
     let selectCount = 0;
     let planTypeValue = "";
-    let planTypeContext: Page | Frame | null = null;
 
     for (const ctx of contexts) {
       // modal: text /No policies available for this member/i exists
@@ -1334,7 +1276,6 @@ async function detectLandingPage(page: Page, timeoutMs = 35_000, memberId?: stri
             .catch(() => "");
           if (value) {
             planTypeValue = value;
-            planTypeContext = ctx;
           }
         }
       }
@@ -1344,6 +1285,7 @@ async function detectLandingPage(page: Page, timeoutMs = 35_000, memberId?: stri
     const urlPayload = readUrlPayload(page.url());
     const urlHasPolicy = !!urlPayload.memberId;
     const urlMatchesMember = urlHasPolicy && !!memberId && sameMember(urlPayload.memberId, memberId);
+    if (await visibleNoPolicyDisclaimer(page)) modal = true;
 
     // Periodic logging every 2s
     if (Date.now() - lastLog >= 2_000) {
@@ -1388,7 +1330,7 @@ async function detectLandingPage(page: Page, timeoutMs = 35_000, memberId?: stri
     // late-rendering results page does. Committing early routes a results page into
     // waitForFreshResult, which then waits for a Policy Selected banner that a
     // results page never has.
-    if (planTypeValue && !stale) {
+    if (planTypeValue && !stale && (!urlHasPolicy || urlMatchesMember)) {
       if (!detailsHoldSince) detailsHoldSince = Date.now();
       const heldMs = Date.now() - detailsHoldSince;
 
@@ -1533,15 +1475,6 @@ export async function runUhcWellmedEligibilityWorkflow(options: {
           rowIndex: row.worksheetRow,
           eventName: "eligibility_uhc_row_extracted",
         });
-
-        // Validate the result and click Select if conditions pass
-        const validationPassed = await validateAndSelectUhcRow(options.page, row, options.context);
-        if (!validationPassed) {
-          // Validation failed - row should be skipped, don't proceed with selection
-          // The validateAndSelectUhcRow already emitted the error and result
-          result.Error = "UHC eligibility result did not pass portal validation.";
-          break;
-        }
 
         await options.context.emit({ type: "eligibility_uhc_result", rowIndex: row.worksheetRow, update: result });
         break;
